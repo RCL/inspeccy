@@ -1,0 +1,142 @@
+Inspeccy changelog
+==================
+
+1.1.0 (unreleased)
+------------------
+
+Changes since 1.0.0.
+
+- Native development workflows
+  - Capture and checkpoint steps
+    - Save screenshots and resumable dumps at selected points in one batch.
+      Repeated steps can use {step} in filenames to keep outputs distinct.
+    - Choose the last completed frame, a still of the current stopped state,
+      or the diagnostic layer view. Completed-frame captures require
+      --pixel-accurate and fail until a full frame has been drawn after
+      starting or resuming the run.
+    - Intermediate checkpoints and final dumps use the same C++ serializer,
+      build identity checks and external-file reference handling.
+    - Validate artifact destinations before execution, including collisions
+      with input files, other outputs and video filename patterns.
+  - Assertions and fixture setup
+    - Add let to save a baseline and expect to compare registers, signed or
+      unsigned memory values, saved values, cycle counts and interrupt totals.
+    - Support equality, inequality and ordered comparisons, bit masks and
+      checked additions for counter deltas and timing limits.
+    - Add fill for RAM initialization and individual byte-register access,
+      including shadow registers and the high/low bytes of IX and IY.
+    - Add explicit symbol_slots mappings for verified unbanked SLD symbols.
+      Symbol resolution, bank geometry and dump handling stay in C++.
+    - Preserve earlier display history when native RAM patches change screen
+      memory. Patches remain debugger operations and consume no guest cycles.
+  - Python cleanup
+    - Remove the duplicate snapshot, symbol and batch adapter package, manual
+      run wrapper, periodic screenshot scripts and unused opcode-tool dump
+      parser. Update installation rules and remove obsolete documentation.
+    - Keep Python for regression drivers, fixture generators, the optional
+      skill installer and emulator maintenance. Agent experiments need only
+      the executable and JSON plans.
+    - Existing batch version 1 plans remain supported. The removed Python
+      adapters are replaced by the documented native CLI operations.
+
+- Profiling and agent guidance
+  - Add --span-stats to measure up to 16 routines, interrupt handlers or loop
+    periods in one run, using addresses or symbols as boundaries.
+  - Report counts, minimum, median, 95th percentile, maximum, mean, budget
+    usage and overruns, plus the location in execution of the longest span.
+    Budgets can follow the frame period or an explicit cycle limit.
+  - Write a readable summary and a JSON report with --span-stats-out; include
+    compact results in status and batch reports. Measurement preserves guest
+    behavior and also works in builds with tracing disabled.
+  - Add the speed-optimizing skill and update the debugging, Next graphics
+    and assembly-layout skills for native assertions, captures, checkpoints,
+    symbol mapping and reproducible measurements.
+  - Extend --capabilities with span statistics and the new batch interfaces.
+
+- Tape loading
+  - Add --tap-mode pulse for standard-speed TAP playback through the EAR bit.
+    The ROM or guest loader runs normally, including loading stripes and
+    real emulated loading time. Instant loading remains the default trap mode.
+  - Use standard pilot, sync and data pulses with a pause between blocks.
+    Playback starts with automatic LOAD typing and follows emulated wall time,
+    so turbo changes do not change tape speed. Mid-load dumps retain position.
+  - Support the Sinclair ROM's alternate $055E loader entry as well as $0556.
+    LOAD and VERIFY check checksums, short blocks and data mismatches; the
+    alternate entry can also treat the flag byte as data.
+  - TAP remains the supported format; this does not add TZX playback.
+
+- Graphics and frame timing
+  - Classic-machine raster rendering
+    - Render border and paper changes in beam order on 48K, 128K, Pentagon
+      and Timex machines with --pixel-accurate and frame-exact captures.
+    - Track screen writes and display-mode changes, including Timex modes
+      and the 128K screen-bank switch, so raster effects and split screens
+      reflect the bytes fetched during the frame.
+    - Model ULA byte fetches and a shared instruction-level write latency.
+      Correct the Pentagon paper phase by 68 T relative to Spectrum timing.
+  - Next rendering
+    - Use the ULA byte-fetch model for ordinary, unscrolled ULA output with
+      explicit Spectrum timing; retain the compositor for enhanced displays.
+    - Treat border writes and shadow-screen RAM writes as beam boundaries.
+      Beeper-only writes do not force a border redraw.
+    - Capture completed beam frames without filling an unfinished tail from
+      the current RAM state.
+  - Scheduling and snapshots
+    - End video frames at their scheduled boundary, preventing writes or
+      Copper activity from the following frame leaking into a capture.
+    - Preserve frame phase, fractional interrupt deadlines and partially
+      drawn pixels across turbo changes in the CLI and SDL frontend.
+    - Preserve the same timing through frame replay and dump/resume.
+    - Restore the border colour from SNA headers before the first guest write.
+  - Remaining limits
+    - Raster timing is instruction-level rather than FPGA subcycle emulation.
+      FLASH and the +2A/+3 $1FFD display effects are not covered by this path.
+      ZX Evolution and Radastan retain their current-state rendering path.
+
+- CPU and memory compatibility
+  - Increment R once per interrupt acknowledge; stack pushes and IM 2 vector
+    reads do not add extra M1 increments.
+  - Wake HALT at the end of the four-T-state NOP slot containing the interrupt.
+    Count every slot begun without double-counting across pauses or resumes.
+  - Decode 128K/+2 and Pentagon paging writes on A15=0 and A1=0, accepting
+    valid short-form port addresses. Other machines retain their own decode.
+  - Apply the Next's selected classic ULA contention at 3.5 MHz, respecting
+    NextRegs $03 and $08. Turbo modes retain their separate timing rules.
+
+- Sound
+  - Model all three Next AY chips in the CLI without requiring --ts. Guest
+    code still enables the hardware TurboSound gate to select chips.
+  - Include all three chips in WAV rendering and preserve the third chip in
+    replay and dumps. PSG register capture continues to cover the first two.
+  - Keep PSG capture at one snapshot per frame interrupt when turbo changes.
+  - Correct repeating AY triangle envelopes to a 32-step period, holding each
+    endpoint for one step instead of producing a shorter, higher-pitched cycle.
+
+- Dumps and compatibility
+  - Resolve relative input paths against the dump's destination directory,
+    allowing dumps saved elsewhere to resume correctly.
+  - Record pulse-tape state, the third AY chip and its audio events, and
+    fractional frame-interrupt timing. Older dumps use compatible defaults.
+  - Checkpoints retain the normal resume limits: external inputs must remain
+    available, and live UART peers/FIFOs and completed-frame history are not
+    restored. Draw a new full frame after resume for a completed-frame capture.
+
+- Packaging, documentation and regression coverage
+  - Use VERSION as the single release-number source and check both plugin
+    manifests against it. Add shared version guidance for code contributors.
+  - Update the README, operator guide, batch and diagnostic references, test
+    guide and skill package documentation.
+  - Remove development dates from comments and reference metadata; keep
+    generated opcode references free of local executable paths and timestamps.
+  - Remove Recalbox packaging, launchers, installers and setup instructions.
+  - Add or extend tests for pulse and instant tape loading, ULA attribute
+    races, paging-port decoding, HALT/R behavior, turbo phase, capture history,
+    relative-path resume, span statistics, AY output and release consistency.
+  - Exercise native scalar assertions, byte registers, symbol mappings, RAM
+    edits, checkpoint continuation and artifact path validation directly
+    through the CLI, including builds with tracing disabled.
+
+1.0.0
+-----
+
+- Initial public source release.

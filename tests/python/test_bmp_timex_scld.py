@@ -323,8 +323,8 @@ def main() -> int:
         # --- Case 5: the --video-out path honours SCLD -----------------------
         # Same programs through the per-frame video encoder; the last frame is
         # the settled screen. Guards two things: that video of a Timex-mode
-        # program does not show the classic $4000/$5800 view, and (since
-        # 2026-08-27) that video and stills go through the SAME machine-aware
+        # program does not show the classic $4000/$5800 view, and that
+        # video and stills go through the SAME machine-aware
         # dispatcher. Video used to call WriteCompositeBmp directly, which
         # rendered every machine on the Next's 320x256 RGB888 canvas -- so a
         # Timex video frame had a 32-pixel border where the same machine's

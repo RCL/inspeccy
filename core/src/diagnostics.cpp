@@ -41,6 +41,75 @@ void IrqDiagnostics::Record(Event E, const Z80State& C, const IoContext& Io)
 	}
 }
 
+void SpanStats::Arm()
+{
+	Watch.assign(65536, 0);
+	for (const auto& S : Spans)
+	{
+		Watch[S.StartPc] = Watch[S.EndPc] = 1;
+	}
+}
+
+void SpanStats::Hit(const Z80State& C, const IoContext& Io)
+{
+	const uint16_t PC = C.PC;
+	if (C.m_bHalted || (C.m_Cycles == LastHitCycle && PC == LastHitPc))
+	{
+		return;
+	}
+	LastHitCycle = C.m_Cycles;
+	LastHitPc = PC;
+	const int Page = Io.m_Mem.IsNext() ? int(Io.m_Mem.Phys8KPageAt(PC)) : -1;
+	for (auto& S : Spans)
+	{
+		// End first, so that Start == End closes one visit and opens the next.
+		if (S.Open && PC == S.EndPc && (S.EndPage < 0 || S.EndPage == Page))
+		{
+			const uint64_t Length = C.m_Cycles - S.OpenCycle;
+			S.Open = false;
+			S.Budget = S.FixedBudget ? S.FixedBudget : C.m_FrameIntPeriod;
+			++S.Count;
+			S.Total += Length;
+			if (Length < S.Min)
+			{
+				S.Min = Length;
+			}
+			if (Length > S.Max || S.Count == 1)
+			{
+				S.Max = Length;
+				S.WorstStartCycle = S.OpenCycle;
+				S.WorstStartNanos = S.OpenNanos;
+				S.WorstBudget = S.Budget;
+			}
+			if (S.Budget && Length > S.Budget)
+			{
+				++S.OverBudget;
+			}
+			if (S.Samples.size() < MaxSamples)
+			{
+				S.Samples.push_back(Length > UINT32_MAX ? UINT32_MAX : uint32_t(Length));
+			}
+			else
+			{
+				++S.OmittedSamples;
+			}
+		}
+		if (PC == S.StartPc && (S.StartPage < 0 || S.StartPage == Page))
+		{
+			if (S.Open)
+			{
+				++S.Reentered; // the earlier start stands; the span is not restarted
+			}
+			else
+			{
+				S.Open = true;
+				S.OpenCycle = C.m_Cycles;
+				S.OpenNanos = Io.WallNanosNow(C.m_Cycles);
+			}
+		}
+	}
+}
+
 void IrqDiagnostics::Expired(
 	Source Interrupt, const Z80State& C, const IoContext& Io, uint64_t Scheduled, uint64_t Deadline)
 {

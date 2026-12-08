@@ -73,6 +73,10 @@ void FrameExact::Save(FrameExactCheckpoint& InOutC)
 	{
 		InOutC.m_Ay2 = *m_Live.m_Ay2;
 	}
+	if (m_Live.m_Ay3)
+	{
+		InOutC.m_Ay3 = *m_Live.m_Ay3;
+	}
 	if (m_Live.m_Tape)
 	{
 		InOutC.m_Tape = *m_Live.m_Tape;
@@ -91,6 +95,7 @@ void FrameExact::Save(FrameExactCheckpoint& InOutC)
 	}
 	InOutC.m_AyActive = m_Live.m_Io->m_AyActive;
 	InOutC.m_CurrentMhz = m_Live.m_Io->m_CurrentMhz;
+	InOutC.m_WallNanos = m_Live.m_Io->WallNanosNow(m_Live.m_Cpu->m_Cycles);
 	InOutC.m_bValid = true;
 }
 
@@ -151,13 +156,19 @@ bool FrameExact::ReplayAndWriteBmp(const char* Path, std::string& OutReason)
 	RIo.m_Cpu = &RCpu;
 	RIo.m_Tape = m_Live.m_Tape ? &Ck->m_Tape : nullptr;
 	RIo.m_Ay2 = m_Live.m_Ay2 ? &Ck->m_Ay2 : nullptr;
+	RIo.m_Ay3 = m_Live.m_Ay3 ? &Ck->m_Ay3 : nullptr;
 	RIo.m_AyActive = Ck->m_AyActive;
 	RIo.m_CurrentMhz = Ck->m_CurrentMhz;
+	// The emulated wall clock, restarted from the checkpoint: the pulse-mode
+	// tape and the UART are timed on it.
+	RIo.m_AccumulatedNanosAtCheckpoint = Ck->m_WallNanos;
+	RIo.m_LastTurboCheckpointCycle = Ck->m_Cycles;
+	RIo.m_NanosPerCycleQ20 = uint64_t((1000.0 * (1ull << 20)) / Ck->m_CurrentMhz + 0.5);
 	uint64_t RBudget = Exit;
 	RIo.m_BudgetPtr = &RBudget;
 
 	// Turbo inside the replay window: replicate the live callback's CPU-side
-	// scaling (period, deadline re-anchor, INT window, hint). The budget stays
+	// scaling (period, preserved frame phase, INT window, hint). The budget stays
 	// the absolute exit cycle - the live run's budget arithmetic already
 	// resolved to it.
 	RMem.m_OnTurboChangeUser = &RIo;
@@ -169,15 +180,13 @@ bool FrameExact::ReplayAndWriteBmp(const char* Path, std::string& OutReason)
 		{
 			return;
 		}
+		// Bank the wall time consumed at the old rate (as main.cpp's does).
+		const uint64_t DCycles = Io.m_Cpu->m_Cycles - Io.m_LastTurboCheckpointCycle;
+		Io.m_AccumulatedNanosAtCheckpoint += (DCycles * Io.m_NanosPerCycleQ20) >> 20;
+		Io.m_LastTurboCheckpointCycle = Io.m_Cpu->m_Cycles;
+		Io.m_NanosPerCycleQ20 = uint64_t((1000.0 * (1ull << 20)) / NewMhz + 0.5);
 		Io.m_CurrentMhz = NewMhz;
-		if (Io.m_Cpu->m_FrameIntPeriod > 0)
-		{
-			const uint64_t NewPeriod = uint64_t(double(Io.m_Cpu->m_FrameIntPeriod) * NewMhz / OldMhz + 0.5);
-			Io.m_Cpu->m_FrameIntPeriod = NewPeriod;
-			Io.m_Cpu->m_NextFrameIntCycle = Io.m_Cpu->m_Cycles + NewPeriod;
-			Io.m_Cpu->m_IntWindow = uint64_t(double(Io.m_Cpu->m_IntWindow) * NewMhz / OldMhz + 0.5);
-			Io.m_Mem.SetFrameIntPeriodHint(NewPeriod);
-		}
+		RescaleVideoClock(Io, OldMhz, NewMhz);
 	};
 	RMem.m_OnDeadlineUser = &RIo;
 	RMem.m_OnDeadline = [](void* User, uint64_t Cycle)
@@ -203,6 +212,7 @@ bool FrameExact::ReplayAndWriteBmp(const char* Path, std::string& OutReason)
 		uint64_t Boundary = RCpu.m_NextFrameIntCycle +
 							((Exit - RCpu.m_NextFrameIntCycle) / RCpu.m_FrameIntPeriod) * RCpu.m_FrameIntPeriod;
 		RunUntil(RCpu, RIo, Boundary, nullptr);
+		RMem.SetRasterTimelineNow(RCpu.m_Cycles); // the classic encoders' frame
 		std::string Err;
 		if (!WriteVisibleScreenBmp(RMem, RIo.m_Sprites, Path, Err))
 		{

@@ -31,6 +31,15 @@ It is also registered as CTest `batch_cli`. Run it directly with:
 python tests/python/test_batch.py build/inspeccy/Release/inspeccy.exe
 ```
 
+`test_batch_native.py` (`batch_native_cli`) covers scalar comparisons and
+saved baselines, signed reads, fills, byte registers, intermediate checkpoints,
+resume equivalence, current/completed captures and artifact collision checks.
+`test_tooling.py` (`shared_tooling`) exercises native dump edits/relocation,
+manifest checks, unbanked-symbol mappings, aliases and assembly queries. Both
+generate their own small NEX/SLD inputs and require no ROM or assembler. The
+Python code drives CLI regressions; the tested agent workflows need only JSON
+plans and the executable. All three run through `tests/run_tests.py` as well.
+
 For new tests with known sequences, batch the patches and checks so the state
 is loaded once and written once, rather than once per routine call. Keep
 independent cases in separate invocations. See the [batch format and timing
@@ -73,7 +82,7 @@ A source comment containing @needs-audio-out requests WAV output. @ram-mb 1 sele
 
 Use --update-refs only after establishing why the changed image is correct. The option overwrites the selected BMP references; it is not a way to dismiss a regression.
 
-The 2026-10-04 transparency correction replaces exposed white/green background
+The transparency correction replaces exposed white/green background
 pixels in 38 video references with the reset black fallback. Opaque pixels and
 ordinary outer borders are unchanged. Register `$4A=0` is a valid black colour,
 not an unset value; ULANext full-ink mode (`$42=255`) also uses `$4A` for its border.

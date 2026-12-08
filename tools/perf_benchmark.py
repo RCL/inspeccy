@@ -13,13 +13,36 @@ import math
 import os
 from pathlib import Path
 import platform
+import shutil
 import statistics
 import subprocess
 import tempfile
 import time
-from snapshot_periodic import locate_binary, positive
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def positive(text):
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
+def locate_binary(override):
+    if override or os.environ.get("INSPECCY"):
+        candidates = [Path(override or os.environ["INSPECCY"])]
+    else:
+        candidates = [ROOT / folder / name
+                      for folder in ("build/inspeccy/Release", "build/inspeccy", "build/Release", "build", "bin")
+                      for name in ("inspeccy.exe", "inspeccy")]
+        found = shutil.which("inspeccy")
+        if found:
+            candidates.append(Path(found))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError("Build inspeccy or provide --inspeccy / INSPECCY")
 
 
 def seconds(text):

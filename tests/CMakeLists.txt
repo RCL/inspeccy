@@ -1,4 +1,7 @@
 # C++ unit tests and Python CLI checks. Included by the root build.
+ADD_EXECUTABLE(inspeccy_test_turbo_phase cpp/test_turbo_phase.cpp)
+TARGET_LINK_LIBRARIES(inspeccy_test_turbo_phase PRIVATE inspeccy_core)
+ADD_TEST(NAME turbo_preserves_video_phase COMMAND inspeccy_test_turbo_phase)
 ADD_EXECUTABLE(inspeccy_test_block_io_flags cpp/test_block_io_flags.cpp)
 TARGET_LINK_LIBRARIES(inspeccy_test_block_io_flags PRIVATE inspeccy_core)
 ADD_TEST(NAME block_io_flags COMMAND inspeccy_test_block_io_flags)
@@ -39,12 +42,16 @@ ADD_EXECUTABLE(inspeccy_test_sprites cpp/test_sprites.cpp)
 TARGET_LINK_LIBRARIES(inspeccy_test_sprites PRIVATE inspeccy_core)
 ADD_TEST(NAME sprite_attributes COMMAND inspeccy_test_sprites ${CMAKE_CURRENT_BINARY_DIR}/sprite-test.bmp)
 IF(Python3_Interpreter_FOUND)
+    ADD_TEST(NAME capture_phase_cli COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/python/test_capture_phase.py $<TARGET_FILE:inspeccy>)
     ADD_TEST(NAME fixture_provenance COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/test_fixtures.py)
     ADD_TEST(NAME agent_skills COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/test_agent_skills.py)
     ADD_TEST(NAME inspection_cli COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/python/test_inspection.py $<TARGET_FILE:inspeccy>)
     ADD_TEST(NAME batch_cli COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/python/test_batch.py $<TARGET_FILE:inspeccy>)
+    ADD_TEST(NAME batch_native_cli COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/python/test_batch_native.py $<TARGET_FILE:inspeccy>)
     ADD_TEST(NAME uart_process COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/python/test_uart_process.py $<TARGET_FILE:inspeccy>)
     SET_TESTS_PROPERTIES(uart_process PROPERTIES SKIP_RETURN_CODE 77)

@@ -141,7 +141,7 @@ def render(meta, rows):
     W("#pragma once")
     W("// Generated Z80/Z80N effects table; regenerate with")
     W("// inspeccy/source/tools/gen_z80_effects.py. Never edit by hand.")
-    W(f"// Source: tests/refs/z80_fingerprint/next50.json, generated {meta.get('generated')}")
+    W("// Source: tests/refs/z80_fingerprint/next50.json")
     W("// (timing observed in inspeccy, effects documented and empirically verified).")
     W("")
     W("#include <stdint.h>")

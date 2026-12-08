@@ -13,12 +13,12 @@ def payload():
     return code + loop + bytes((0x18, (-len(loop) - 2) & 255))
 
 
-def basic_program():
+def basic_program(prefix=b''):
     def line(number, body):
         body += b'\r'
         return struct.pack('>H', number) + struct.pack('<H', len(body)) + body
     # Read PROG from the system variables: TR-DOS reserves extra workspace.
-    rem = line(1, b'\xea' + payload())
+    rem = line(1, b'\xea' + prefix + payload())
     def number(value):
         return str(value).encode('ascii') + b'\x0e\0\0' + struct.pack('<H', value) + b'\0'
     call = (b'\xf9\xc0(\xbe' + number(23635) + b'+' + number(256)
@@ -26,7 +26,7 @@ def basic_program():
     return rem + line(10, call)
 
 
-def write_tap(path: Path):
+def write_tap(path: Path, prefix=b'', extra_blocks=()):
     def block(flag, data):
         body = bytes((flag,)) + data
         checksum = 0
@@ -34,9 +34,10 @@ def write_tap(path: Path):
             checksum ^= value
         body += bytes((checksum,))
         return struct.pack('<H', len(body)) + body
-    basic = basic_program()
+    basic = basic_program(prefix)
     header = b'\0' + b'boot_test ' + struct.pack('<HHH', len(basic), 10, len(basic))
-    path.write_bytes(block(0, header) + block(255, basic))
+    path.write_bytes(block(0, header) + block(255, basic)
+                     + b''.join(block(flag, data) for flag, data in extra_blocks))
 
 
 def write_trd(path: Path, name: str):

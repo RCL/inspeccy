@@ -1,15 +1,15 @@
 {
   "name": "inspeccy-skills",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "Inspeccy contributors"
   },
-  "description": "Inspeccy experiments, sjasmplus bank analysis and Spectrum Next graphics diagnostics.",
+  "description": "Inspeccy experiments, sjasmplus bank analysis, Spectrum Next graphics diagnostics and frame-time measurement.",
   "skills": "./skills/",
   "interface": {
     "displayName": "Inspeccy Skills",
     "shortDescription": "Debug Spectrum programs with Inspeccy.",
-    "longDescription": "Shared workflows for compact emulator experiments, assembly layout and bank contracts, and Spectrum Next graphics diagnostics.",
+    "longDescription": "Shared workflows for compact emulator experiments, assembly layout and bank contracts, Spectrum Next graphics diagnostics, and measuring code against the frame.",
     "developerName": "Inspeccy contributors",
     "category": "Developer Tools",
     "capabilities": [],

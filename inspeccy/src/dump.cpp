@@ -261,17 +261,16 @@ std::string PathRelativeToDir(const std::string& AbsPath, const std::filesystem:
 	}
 	std::error_code Ec;
 	fs::path P(AbsPath);
-	if (P.is_relative())
-	{
-		// The user passed a relative path; keep it relative to the CWD-when-relative
-		// sense by normalising directly. Don't pretend it's "absolute".
-		return P.lexically_normal().generic_string();
-	}
+	// A relative path is relative to the current directory. Resume resolves
+	// stored paths against the dump's directory (ResolveRefPathFromDump), so it
+	// must be re-expressed against BaseDir like any other path; storing it as
+	// typed breaks resume of a dump written outside the current directory.
 	fs::path Abs = fs::absolute(P, Ec);
 	if (Ec)
 	{
-		return P.generic_string();
+		return P.lexically_normal().generic_string();
 	}
+	Abs = Abs.lexically_normal();
 	fs::path Rel = fs::relative(Abs, BaseDir, Ec);
 	if (Ec || Rel.empty())
 	{
@@ -571,6 +570,17 @@ void WriteTape(JsonWriter& InOutW, const TapePlayer* Tape)
 	InOutW.Uint("block_count", Tape->BlockCount());
 	InOutW.Uint("blocks_delivered", Tape->BlocksDelivered());
 	InOutW.Uint("bytes_delivered", Tape->BytesDelivered());
+	// Pulse mode: the motor, so the resumed tape carries on from the same
+	// point of the same wall clock. The edges are rebuilt from the file.
+	InOutW.Bool("pulse", Tape->IsPulseMode());
+	if (Tape->IsPulseMode())
+	{
+		InOutW.Uint("motor_arm_cycle", Tape->MotorArmCycle());
+		InOutW.Bool("motor_started", Tape->MotorStarted());
+		InOutW.Uint("motor_start_nanos", Tape->MotorStartNanos());
+		InOutW.Uint("edge_count", Tape->EdgeCount());
+		InOutW.Uint("length_nanos", Tape->LengthNanos());
+	}
 	InOutW.EndObject();
 }
 
@@ -663,6 +673,7 @@ void WriteScheduler(JsonWriter& InOutW, const Z80State& C)
 		}
 	};
 	WriteCycle("next_frame_int_cycle", C.m_NextFrameIntCycle);
+	InOutW.Uint("frame_int_subcycle", C.m_FrameIntSubcycle);
 	WriteCycle("next_psg_tick_cycle", C.m_NextPsgTickCycle);
 	WriteCycle("next_stats_tick_cycle", C.m_NextStatsTickCycle);
 	WriteCycle("next_event_cycle", C.m_NextEventCycle);
@@ -891,6 +902,7 @@ void WriteAudio(JsonWriter& InOutW, const AudioRenderer* A, const std::filesyste
 																	: "abc");
 	InOutW.Uint("ay0_writes", A->AyWritesLogged(0));
 	InOutW.Uint("ay1_writes", A->AyWritesLogged(1));
+	InOutW.Uint("ay2_writes", A->AyWritesLogged(2));
 	InOutW.Uint("dac_writes", A->DacWritesLogged());
 	InOutW.Uint("dac_derived_rate_hz", A->DacDerivedRateHz());
 	InOutW.Uint("beeper_writes", A->BeeperEdgesLogged());
@@ -1334,6 +1346,7 @@ bool WriteDumpJson(const DumpReport& R, const char* Path, std::string& OutError)
 		W.Int("int_window_mode", O.m_IntWindowMode);
 		W.Uint("tap_type_frame", O.m_TapTypeFrame);
 		W.Bool("tap_type_frame_set", O.m_bTapTypeFrameSet);
+		W.Bool("tap_pulse", O.m_bTapPulse);
 		W.EndObject();
 	}
 
@@ -1358,6 +1371,10 @@ bool WriteDumpJson(const DumpReport& R, const char* Path, std::string& OutError)
 	{
 		WriteAy(W, *R.m_Ay2, "ay2");
 		WritePsg(W, R.m_Capture2, DumpDir, "psg2");
+	}
+	if (R.m_Ay3)
+	{
+		WriteAy(W, *R.m_Ay3, "ay3");
 	}
 	W.Uint("ay_active", R.m_AyActive);
 	WriteTape(W, R.m_Tape);
@@ -1951,6 +1968,9 @@ bool LoadRunConfigFromDump(const JsonValue& Root, DumpRunConfig& Out, std::strin
 		{
 			return false;
 		}
+		// Added after the field set above; a dump from before it is a trap run.
+		const JsonValue* Tp = Opt->Find("tap_pulse");
+		O.m_bTapPulse = Tp && Tp->IsBool() && Tp->m_bB;
 		const JsonValue* Iw = Opt->Find("int_window_mode");
 		int64_t IwV = -1;
 		if (!Iw || !Iw->TryAsInt(IwV) || IwV < -1)
@@ -3041,7 +3061,7 @@ bool LoadAudioFromDump(const JsonValue& Root, AudioRenderer& Out, std::string& O
 	}
 	std::string B64;
 	std::vector<uint8_t> Packed;
-	uint64_t Ay0 = 0, Ay1 = 0, Dac = 0, Beep = 0, Samples = 0, LastDac = 0, FirstDac = UINT64_MAX;
+	uint64_t Ay0 = 0, Ay1 = 0, Ay2 = 0, Dac = 0, Beep = 0, Samples = 0, LastDac = 0, FirstDac = UINT64_MAX;
 	const JsonValue* Fd = A->Find("first_dac_nanos");
 	if (!ReadString(*A, "events_b64", B64, OutError) || (!B64.empty() && !DecodeBase64(B64, Packed, OutError)) ||
 		!ReadNumLike(*A, "ay0_writes", Ay0, OutError) || !ReadNumLike(*A, "ay1_writes", Ay1, OutError) ||
@@ -3055,7 +3075,13 @@ bool LoadAudioFromDump(const JsonValue& Root, AudioRenderer& Out, std::string& O
 		}
 		return false;
 	}
-	if (!Out.RestoreFromDump(Packed, Ay0, Ay1, Dac, Beep, FirstDac, LastDac, Samples))
+	// ay2_writes is newer than the format: an older dump simply has none
+	if (const JsonValue* W2 = A->Find("ay2_writes"); W2 && !W2->TryAsUInt(Ay2))
+	{
+		OutError = "invalid audio.ay2_writes";
+		return false;
+	}
+	if (!Out.RestoreFromDump(Packed, Ay0, Ay1, Ay2, Dac, Beep, FirstDac, LastDac, Samples))
 	{
 		OutError = "audio.events_b64 is not a whole number of events";
 		return false;
@@ -3425,6 +3451,15 @@ bool LoadSchedulerFromDump(const JsonValue& Root, Z80State& Out, std::string& Ou
 		return false;
 	}
 	uint64_t T;
+	if (S->Find("frame_int_subcycle"))
+	{
+		if (!ReadNumLike(*S, "frame_int_subcycle", T, OutError) || T > 65535)
+		{
+			OutError = "frame_int_subcycle must be 0..65535";
+			return false;
+		}
+		Out.m_FrameIntSubcycle = uint16_t(T);
+	}
 	if (S->Find("frame_int_period"))
 	{
 		if (!ReadNumLike(*S, "frame_int_period", T, OutError))

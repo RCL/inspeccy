@@ -890,6 +890,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # Standalone scripted tests — invoked as subprocesses, count toward pass/fail.
     standalone = [
+        ("batch_cli", Path(__file__).parent / "python" / "test_batch.py"),
+        ("batch_native_cli", Path(__file__).parent / "python" / "test_batch_native.py"),
+        ("shared_tooling", Path(__file__).parent / "python" / "test_tooling.py"),
         ("cli_validation", Path(__file__).parent / "python" / "test_cli_validation.py"),
         ("uart_process", Path(__file__).parent / "python" / "test_uart_process.py"),
         ("comparison_tools", Path(__file__).parent / "python" / "test_comparison_tools.py"),
@@ -901,6 +904,11 @@ def main(argv: list[str] | None = None) -> int:
         ("bmp_timex_scld", Path(__file__).parent / "python" / "test_bmp_timex_scld.py"),
         ("z80_load", Path(__file__).parent / "python" / "test_z80_load.py"),
         ("tap_load", Path(__file__).parent / "python" / "test_tap_load.py"),
+        ("tap_pulse", Path(__file__).parent / "python" / "test_tap_pulse.py"),
+        ("version_single_source", Path(__file__).parent / "python" / "test_version_single_source.py"),
+        ("attr_race", Path(__file__).parent / "python" / "test_attr_race.py"),
+        ("paging_port_decode", Path(__file__).parent / "python" / "test_paging_port_decode.py"),
+        ("halt_r_count", Path(__file__).parent / "python" / "test_halt_r_count.py"),
         ("layer2_window", Path(__file__).parent / "python" / "test_layer2_window.py"),
         ("bmp_frame_exact", Path(__file__).parent / "python" / "test_bmp_frame_exact.py"),
         ("floating_bus", Path(__file__).parent / "python" / "test_floating_bus.py"),
@@ -926,6 +934,7 @@ def main(argv: list[str] | None = None) -> int:
         ("until_pc", Path(__file__).parent / "python" / "test_until_pc.py"),
         ("plain_dispatch_equiv", Path(__file__).parent / "python" / "test_plain_dispatch_equiv.py"),
         ("resume_input", Path(__file__).parent / "python" / "test_resume_input.py"),
+        ("resume_relative_paths", Path(__file__).parent / "python" / "test_resume_relative_paths.py"),
         ("int_window", Path(__file__).parent / "python" / "test_int_window.py"),
         ("line_int", Path(__file__).parent / "python" / "test_line_int.py"),
     ]
@@ -937,7 +946,8 @@ def main(argv: list[str] | None = None) -> int:
             runner.skip_count += 1
             continue
         rc = subprocess.run(
-            [sys.executable, str(path)] + ([str(runner.inspeccy)] if name == "uart_process" else []),
+            [sys.executable, str(path)] + ([str(runner.inspeccy)] if name in
+                ("uart_process", "batch_cli", "batch_native_cli", "shared_tooling") else []),
             cwd=str(Path(__file__).parent.parent)).returncode
         if rc == 0:
             print(f"[PASS] {name}")

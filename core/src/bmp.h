@@ -30,6 +30,9 @@ struct BeamDrawer
 	// Flush the beam up to `Cycle` (rolling frames over as needed), drawing spans
 	// from the current live state of Mem/Sprites. Call before a boundary write lands.
 	void FlushTo(const MemoryBus& Mem, const SpritesState* Sprites, uint64_t Cycle);
+	// After flushing at the old CPU clock, re-anchor the same partially drawn
+	// frame to the rescaled cycle domain. Preserve pixels and the draw cursor.
+	void Reclock(uint64_t FrameIntPeriod, uint64_t FrameOrigin);
 	// Complete the in-progress frame (draw its remaining pixels) and promote it.
 	void Finish(const MemoryBus& Mem, const SpritesState* Sprites);
 	// Write the last completed frame (or the in-progress one if none completed).
@@ -53,6 +56,8 @@ struct BeamDrawer
 	void Begin(uint64_t Origin);
 	int PixelForCycle(uint64_t Cycle) const;
 	void DrawSpan(const MemoryBus& Mem, const SpritesState* Sprites, int From, int To);
+	void FetchClassicUla(const MemoryBus& Mem, uint64_t Cycle);
+	void Complete(const MemoryBus& Mem, const SpritesState* Sprites);
 
 	std::vector<uint8_t> m_Image; // current frame (COMP_IMAGE_SIZE, BGR bottom-up)
 	std::vector<uint8_t> m_Completed; // last fully-scanned frame
@@ -63,6 +68,11 @@ struct BeamDrawer
 	uint64_t m_CyclesPerLine = 0;
 	int m_Lines = 312;
 	int m_TopBorder = 64;
+	std::vector<uint8_t> m_ClassicPaper;
+	int m_ClassicFetch = 0;
+	int m_ClassicTiming = 0;
+	uint8_t m_ClassicBitmap = 0;
+	bool m_bClassicPaper = true;
 };
 
 // Render the Spectrum-displayed screen (paper area + 48-pixel border) to a

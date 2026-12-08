@@ -114,6 +114,7 @@ std::string InspectionStateJson(const Z80State& C, const IoContext& Io, const Sl
 		return InspectionAddressJson(A, M.InspectMapping(A), Symbols);
 	};
 	std::string R = "{\"version\":1,\"cpu\":" + InspectionCpuJson(C) + ",\"cycles\":" + std::to_string(C.m_Cycles) +
+					",\"wall_nanos\":" + std::to_string(Io.WallNanosNow(C.m_Cycles)) +
 					",\"identity\":" + InspectionIdentityJson(Identity, BoundSymbols) + ",\"pc\":" + Address(C.PC) +
 					",\"slots\":[";
 	for (unsigned I = 0; I < 8; ++I)
@@ -139,6 +140,7 @@ std::string InspectionStateJson(const Z80State& C, const IoContext& Io, const Sl
 	{
 		R += "null";
 	}
+	R += ",\"paging\":{\"port_7ffd\":" + std::to_string(M.GetPort7FFD()) + "}";
 	R += ",\"pc_bytes\":[";
 	for (unsigned I = 0; I < PcBytes; ++I)
 	{
@@ -428,7 +430,8 @@ std::string DeviceResultJson(const DeviceQuery& Q, const IoContext& Io, const st
 
 std::string InspectionCapabilitiesJson()
 {
-	return "{\"version\":1,\"tool\":\"inspeccy\",\"tool_version\":\"" INSPECCY_VERSION "\",\"capability_revision\":\"2026-09-20\",\"trace_support\":"
+	return "{\"version\":1,\"tool\":\"inspeccy\",\"tool_version\":\"" INSPECCY_VERSION
+		   "\",\"capability_revision\":\"native-workflows-1\",\"trace_support\":"
 #if INSPECCY_TRACE_SUPPORT
 		   "true"
 #else
@@ -436,7 +439,11 @@ std::string InspectionCapabilitiesJson()
 #endif
 		   ",\"batch_version\":1,\"batch_operations\":[\"set\",\"write\",\"read\",\"write_value\",\"read_value\","
 		   "\"expect_memory\",\"expect_value\",\"expect_regs\",\"nextreg\",\"run\",\"call\",\"repeat\",\"read_regs\","
-		   "\"read_state\",\"read_device\",\"expect_device\"],\"inspection_version\":1,\"irq_diagnostics_version\":1,"
+		   "\"read_state\",\"read_device\",\"expect_device\",\"fill\",\"let\",\"expect\",\"capture\",\"checkpoint\"],"
+		   "\"batch_artifacts_version\":1,\"batch_assertions_version\":1,\"batch_symbol_slots_version\":1,"
+		   "\"inspection_version\":1,\"irq_diagnostics_version\":1,"
+		   "\"span_stats_version\":1,"
 		   "\"devices\":[\"palette\",\"sprite_attrs\",\"sprite_pattern\",\"ay\"],\"limits\":{\"stack_words\":64,"
-		   "\"pc_bytes\":64,\"irq_events\":4096,\"irq_locations\":256,\"batch_observation_bytes\":16777216}}";
+		   "\"pc_bytes\":64,\"irq_events\":4096,\"irq_locations\":256,\"spans\":16,\"span_samples\":1048576,"
+		   "\"batch_artifacts\":256,\"batch_observation_bytes\":16777216}}";
 }

@@ -25,6 +25,7 @@ struct MetricsCapture;
 struct BeamDrawer;
 struct TapePlayer;
 struct IrqDiagnostics;
+struct SpanStats;
 struct NextUart;
 
 struct IoContext
@@ -154,6 +155,9 @@ struct IoContext
 	}
 	// Primary execution only; replay contexts deliberately leave this null.
 	IrqDiagnostics* m_IrqDiagnostics = nullptr;
+	// --span-stats: cycle counts between program locations. Arming it selects
+	// the breakpoint dispatcher; replay contexts leave it null.
+	SpanStats* m_SpanStats = nullptr;
 	// Next UART at $133B..$163B (--uart-pi / --uart-esp); nullptr = ports float.
 	NextUart* m_Uart = nullptr;
 };

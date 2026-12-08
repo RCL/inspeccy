@@ -5,12 +5,12 @@ sample program. The guides below cover the individual interfaces.
 
 - [Operator guide](operator-guide.md): input formats, ROMs, timing, output,
   keyboard scripts, traces and the limits of dump/resume.
-- [Batch experiments](batch.md): JSON steps for patches, runs, routine calls
-  and assertions, including failure reports and exit codes.
-- [Diagnostics](diagnostics.md): stopped-state reports, device queries and
-  interrupt attribution.
-- [Tools](../tools/README.md): build manifests, assembly analysis, Python
-  adapters, captures and measurement helpers.
+- [Batch experiments](batch.md): JSON steps for patches, runs, routine calls,
+  scalar assertions, captures and checkpoints, including failure reports.
+- [Diagnostics](diagnostics.md): stopped-state reports, device queries,
+  interrupt attribution and span statistics.
+- [Tools](../tools/README.md): build manifests, native assembly analysis and
+  experiment workflows, measurement companions and maintenance scripts.
 - [Trace viewer](../inspeccy-viewer/README.md): the optional Qt application.
 - [Interactive emulator](../inspeccy-emul/README.md): SDL, handheld and browser
   builds.

@@ -6,7 +6,7 @@ with $38 (white paper / black ink) and writes one $FF pixel byte, then runs
 it with --bmp-out and asserts the composite contains the three expected
 colour families (white paper, blue border, black ink pixels).
 
-Guards the regression fixed 2026-07-18: palettes and NR_14 used to zero-init,
+Guards a rendering regression: palettes and NR_14 used to zero-init,
 so every ULA pixel matched the transparency test and classic .sna machines
 produced uniform border-colour-only BMPs ("flat frames") from --bmp-out and
 --video-out.

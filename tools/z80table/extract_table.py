@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
-import datetime as dt
 import json
 import os
 import re
@@ -575,9 +574,7 @@ def main() -> int:
 
     out = {
         "meta": {
-            "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "generator": "tools/z80table/extract_table.py",
-            "inspeccy": str(isp.exe),
             "machine": args.machine,
             "sjasmplus": sj_version,
             "timing_source": "inspeccy trace cycle stamps, contention off",

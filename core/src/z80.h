@@ -34,6 +34,7 @@ struct Z80State
 
 	// Interrupt scheduling. Same cycle space as Cycles.
 	uint64_t m_NextFrameIntCycle = UINT64_MAX; // UINT64_MAX = disabled
+	uint16_t m_FrameIntSubcycle = 0; // deadline is this many 1/65536 CPU cycles earlier
 	uint64_t m_NextEventCycle = UINT64_MAX; // min(Budget, all deadlines)
 	uint64_t m_FrameIntPeriod = 0; // 0 = disabled
 	uint64_t m_InterruptsAccepted = 0; // diagnostic counter
@@ -273,8 +274,8 @@ enum ContentionKind
 	kContentionKindAddr4000 = 1, // 48K + Timex home RAM: $4000-$7FFF
 	kContentionKindBank128 = 2, // 128K: bank 5 at $4000 + odd bank paged at $C000 ($7FFD bit 0)
 	kContentionKindPlus3 = 3, // +2A/+3: bank 5 at $4000 + banks 4-7 at $C000 ($7FFD bit 2)
-	// Next: no ULA contention modelled (the core does contend bank 5/7 at
-	// 3.5 MHz unless NR $08 bit 6; not done here), but at 28 MHz the FPGA
+	// Next: at 3.5 MHz, use NR $03's ULA timing unless NR $08 bit 6
+	// disables contention. At 28 MHz the FPGA
 	// inserts one wait state on EVERY memory read - opcode fetch, operand,
 	// data, stack, DMA source - and none on writes or I/O. zxnext.vhd,
 	// "wait states on memory read cycles at 28MHz": the SRAM cycle takes the
@@ -338,7 +339,7 @@ inline ContentionWindow ContentionWindowFor(MachineModel M)
 // Contention parameters for the Fuse-style delay tables. line0 is the
 // frame-relative origin and tperline the scanline length. Delays are charged
 // per instruction; individual M-cycle placement is approximate.
-// Pentagon and Next have no contended RAM in this model.
+// Pentagon has no contended RAM. Next selects its timing dynamically.
 struct ContentionModel
 {
 	int32_t m_Line0 = 8944; // T-state of ttl==0 (frame origin = interrupt)
@@ -448,11 +449,31 @@ inline uint16_t TopBorderLinesFor(MachineModel M)
 	return 64;
 }
 
+// T-states from the start of raster line 0 (the frame interrupt) to the
+// paper-left of a line. The Spectrum ULAs put the interrupt at the paper-left
+// phase (48K: paper at 64 x 224 = 14336 T). The Pentagon's interrupt comes
+// 68 T before that phase: its first paper pixel is at 17988 T = 80 x 224 + 68
+// (the timing described by libspectrum's machine model).
+inline int PaperOffsetTFor(MachineModel M)
+{
+	switch (M)
+	{
+	case MachineModel::kMachineModelPentagon128:
+		return 68;
+	default:
+		return 0;
+	}
+}
+
 // Frame-interrupt control. EnableFrameInterrupts arms the first interrupt at
 // (Cpu.Cycles + FrameIntPeriodTStates). DisableFrameInterrupts removes the
 // interrupt source.
 void EnableFrameInterrupts(Z80State& InOutCpu, uint64_t FrameIntPeriodTStates);
 void DisableFrameInterrupts(Z80State& InOutCpu);
+
+// Changing the CPU clock does not restart the ULA frame. Preserve the
+// remaining (or overdue) time of each video deadline in wall-clock units.
+void RescaleVideoClock(IoContext& Io, double OldMhz, double NewMhz);
 
 // PSG capture tick scheduling. Period in T-states (= Mhz * 1'000'000 / Rate).
 void EnablePsgTicks(Z80State& InOutCpu, uint64_t PsgTickPeriodTStates);

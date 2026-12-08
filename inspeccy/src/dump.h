@@ -64,6 +64,7 @@ struct DumpRunOptions
 	int64_t m_IntWindowMode = -1;
 	uint64_t m_TapTypeFrame = 96;
 	bool m_bTapTypeFrameSet = false;
+	bool m_bTapPulse = false; // --tap-mode pulse
 	int m_InputTapFrames = 2;
 	bool m_bInputLog = true;
 };
@@ -110,6 +111,7 @@ struct DumpReport
 	const PsgCapture* m_Capture = nullptr; // null when --no PSG capture
 	const AyState* m_Ay2 = nullptr; // TurboSound second chip (--ts)
 	const PsgCapture* m_Capture2 = nullptr; // and its capture
+	const AyState* m_Ay3 = nullptr; // the Next's third chip
 	uint8_t m_AyActive = 0; // the chip register writes go to
 	const InputState* m_Input = nullptr; // null when no --input script
 	const Trdos* m_Trd = nullptr; // present always; emitted only if IsSupportActive

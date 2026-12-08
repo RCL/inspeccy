@@ -106,9 +106,10 @@ struct AyChip
 		}
 		if (S & 0x02)
 		{
-			// ALTERNATE: triangle - reverse and step back inside the range.
+			// ALTERNATE: triangle - reverse, repeating the end level (15..0,
+			// 0..15: 32 steps a period, as the chip's 5-bit counter runs).
 			m_EnvDir = -m_EnvDir;
-			m_EnvLevel += 2 * m_EnvDir;
+			m_EnvLevel += m_EnvDir;
 		}
 		else
 		{
@@ -229,7 +230,7 @@ std::vector<uint8_t> AudioRenderer::PackEvents() const
 	return Out;
 }
 
-bool AudioRenderer::RestoreFromDump(const std::vector<uint8_t>& PackedEvents, uint64_t AyWrites0, uint64_t AyWrites1,
+bool AudioRenderer::RestoreFromDump(const std::vector<uint8_t>& PackedEvents, uint64_t AyWrites0, uint64_t AyWrites1, uint64_t AyWrites2,
 	uint64_t DacWrites, uint64_t BeeperEdges, uint64_t FirstDacNanos, uint64_t LastDacNanos,
 	uint64_t SamplesAlreadyWritten)
 {
@@ -253,6 +254,7 @@ bool AudioRenderer::RestoreFromDump(const std::vector<uint8_t>& PackedEvents, ui
 	}
 	m_AyWrites[0] = AyWrites0;
 	m_AyWrites[1] = AyWrites1;
+	m_AyWrites[2] = AyWrites2;
 	m_DacWrites = DacWrites;
 	m_BeeperEdges = BeeperEdges;
 	m_FirstDacNanos = FirstDacNanos;
@@ -288,9 +290,10 @@ bool AudioRenderer::Finalise(uint64_t TotalNanos, uint32_t AyClockHz, std::strin
 		{
 			for (const Event& E : m_Events)
 			{
-				if (E.m_Src == kSrcAy0Reg || E.m_Src == kSrcAy1Reg)
+				if (E.m_Src == kSrcAy0Reg || E.m_Src == kSrcAy1Reg || E.m_Src == kSrcAy2Reg)
 				{
-					fprintf(DF, "%llu %d %u %u\n", (unsigned long long)E.m_Nanos, E.m_Src == kSrcAy1Reg ? 1 : 0, E.m_A,
+					fprintf(DF, "%llu %d %u %u\n", (unsigned long long)E.m_Nanos,
+						E.m_Src == kSrcAy0Reg ? 0 : (E.m_Src == kSrcAy1Reg ? 1 : 2), E.m_A,
 						E.m_B);
 				}
 			}
@@ -317,8 +320,8 @@ bool AudioRenderer::Finalise(uint64_t TotalNanos, uint32_t AyClockHz, std::strin
 	const int Channels = bStereo ? 2 : 1;
 
 	// Fixed output scaling (documented, never auto-gain):
-	//   AY: per-side weighted sum max = 1.5 * 65535 per chip; >> 4 with two
-	//       chips gives <= 12287 each, 24575 total.
+	//   AY: per-side weighted sum max = 1.5 * 65535 per chip; >> 4 gives
+	//       <= 6143 a chip, 18431 with the Next's three.
 	//   DAC: (byte - 128) << 5 per DAC -> +-4096 each, +-8192 a side
 	//        (A + B left, C + D right).
 	//   Beeper: +-2048.
@@ -332,7 +335,7 @@ bool AudioRenderer::Finalise(uint64_t TotalNanos, uint32_t AyClockHz, std::strin
 		return true;
 	}
 
-	AyChip Chips[2];
+	AyChip Chips[3];
 	int32_t DacHold[4] = {0, 0, 0, 0}; // A..D, centred (-128..127) after first write
 	auto HoldDacs = [&DacHold](uint8_t Mask, uint8_t Sample)
 	{
@@ -383,6 +386,9 @@ bool AudioRenderer::Finalise(uint64_t TotalNanos, uint32_t AyClockHz, std::strin
 					break;
 				case kSrcAy1Reg:
 					Chips[1].Write(E.m_A, E.m_B);
+					break;
+				case kSrcAy2Reg:
+					Chips[2].Write(E.m_A, E.m_B);
 					break;
 				case kSrcDacDf:
 					HoldDacs(9, E.m_A);

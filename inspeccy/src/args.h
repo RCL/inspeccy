@@ -17,6 +17,8 @@ struct Args
 	std::string m_Z80Path; // --z80 <path>; .z80 snapshot (load-only)
 	std::string m_TapPath; // --tap <path>; .tap tape (cold-boot + auto LOAD "")
 	uint64_t m_TapTypeFrame = 96; // --tap-type-frame N; frame to start auto-typing LOAD ""
+	bool m_bTapPulse = false; // --tap-mode pulse: play the tape through the EAR bit at real
+							  // speed (the ROM loader runs, border stripes and all); trap otherwise
 	bool m_bTapTypeFrameSet = false; // explicit N is used verbatim; the default is scaled
 									 // to the machine's frame length (the ROM boot takes a
 									 // fixed CYCLE count, so 60Hz machines need more frames)
@@ -162,6 +164,8 @@ struct Args
 	std::string m_InspectOutPath;
 	std::string m_IrqDiagnosticsPath;
 	std::string m_IrqDiagnosticsOutPath;
+	std::string m_SpanStatsPath; // --span-stats <JSON>: cycle counts between program locations
+	std::string m_SpanStatsOutPath;
 
 	std::string m_DotPath; // --dot <path>; NextZXOS dot command
 	std::string m_NexPath; // --nex <path>; Spectrum Next .NEX file

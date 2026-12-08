@@ -47,6 +47,7 @@ struct FrameExactCheckpoint
 	SpritesState m_Sprites;
 	AyState m_Ay;
 	AyState m_Ay2;
+	AyState m_Ay3;
 	TapePlayer m_Tape;
 	InputState m_Input;
 	Trdos m_Trd;
@@ -55,6 +56,7 @@ struct FrameExactCheckpoint
 	std::unique_ptr<ZxnDmaState> m_Dma;
 	uint8_t m_AyActive = 0;
 	double m_CurrentMhz = 3.5;
+	uint64_t m_WallNanos = 0; // Io.WallNanosNow(m_Cycles) at save time
 };
 
 struct FrameExact
@@ -68,6 +70,7 @@ struct FrameExact
 		ZxnDmaState* m_Dma = nullptr; // nullable
 		AyState* m_Ay = nullptr;
 		AyState* m_Ay2 = nullptr; // nullable (--ts only)
+		AyState* m_Ay3 = nullptr; // nullable (Next only)
 		TapePlayer* m_Tape = nullptr; // nullable
 		InputState* m_Input = nullptr; // nullable
 		Trdos* m_Trd = nullptr; // nullable

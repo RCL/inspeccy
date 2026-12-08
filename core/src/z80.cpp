@@ -1,4 +1,5 @@
 #include "z80.h"
+#include "bmp.h"
 #include "diagnostics.h"
 
 #include "ay.h"
@@ -786,8 +787,8 @@ template <class Pol> inline void AcceptInterrupt(Z80State& InOutC, MemoryBus& In
 	InOutC.IFF1 = 0;
 	InOutC.IFF2 = 0;
 
-	// Two M1 cycles during interrupt acknowledge -> two R increments.
-	IncR(InOutC);
+	// The interrupt acknowledge is one (long) M1 cycle -> one R increment; the
+	// pushes and the IM 2 vector reads are not M1 cycles.
 	IncR(InOutC);
 
 	// Stash the SP-before-push and the PC about to be pushed so the
@@ -1129,19 +1130,28 @@ inline void WriteIoPort(IoContext& InOutIo, uint16_t Port, uint8_t Value)
 			{
 				Cap->OnAyWrite(R, V);
 			}
-			if (UNLIKELY(InOutIo.m_Audio != nullptr) && InOutIo.m_AyActive < 2)
+			if (UNLIKELY(InOutIo.m_Audio != nullptr))
 			{
-				InOutIo.m_Audio->OnAyWrite(InOutIo.m_AyActive != 0 ? 1 : 0, R, V,
+				InOutIo.m_Audio->OnAyWrite(InOutIo.m_AyActive, R, V,
 					InOutIo.WallNanosNow(InOutIo.m_Cpu ? InOutIo.m_Cpu->m_Cycles : 0));
 			}
 			return;
 		}
 	}
 
-	if ((Port & 0xC002) == 0x4000)
+	// 128K paging port. The 128K/+2 ULA and the Pentagon decode $7FFD on A15=0
+	// and A1=0 only, so `ld a,bank : out ($FD),a` (port $xxFD, A14 clear) pages
+	// as well; the short port address is valid on these machines.
+	// The +2A/+3 decode A14 too (their $1FFD shares A15=A1=0), as do the Next
+	// and the Uno cores.
 	{
-		InOutIo.m_Mem.WritePort7FFD(Value);
-		return;
+		const bool bFullDecode = InOutIo.m_Mem.IsPlus3() || InOutIo.m_Mem.IsNext() || InOutIo.m_Mem.IsZxEvo() ||
+								 InOutIo.m_Mem.IsZxUno() || InOutIo.m_Mem.IsTimex();
+		if (bFullDecode ? (Port & 0xC002) == 0x4000 : (Port & 0x8002) == 0x0000)
+		{
+			InOutIo.m_Mem.WritePort7FFD(Value);
+			return;
+		}
 	}
 	// +2A/+3 second paging port $1FFD (A15=A14=A13=0, A12=1, A1=0).
 	if (InOutIo.m_Mem.IsPlus3() && (Port & 0xF002) == 0x1000)
@@ -1275,6 +1285,24 @@ inline void WriteIoPort(IoContext& InOutIo, uint16_t Port, uint8_t Value)
 			InOutIo.m_Audio->OnBeeperEdge(
 				uint8_t((Value >> 4) & 1), InOutIo.WallNanosNow(InOutIo.m_Cpu ? InOutIo.m_Cpu->m_Cycles : 0));
 		}
+		// A border change is a beam boundary like a display write: the eager
+		// drawer paints up to this cycle in the old colour first, so border
+		// effects - the tape loader's stripes, raster bars - land where the
+		// beam was. Beeper-only writes (same colour) cost nothing.
+		// Machines without the drawer record the change for their frame
+		// encoders instead (MemoryBus::RasterTimeline).
+		if ((Value & 0x07) != InOutIo.m_Mem.GetBorderColour())
+		{
+			const uint64_t Cycles = InOutIo.m_Cpu ? InOutIo.m_Cpu->m_Cycles : 0;
+			if (UNLIKELY(InOutIo.m_Mem.HasBeamBoundaryHook()) && InOutIo.m_Mem.IsBeamArmed(Cycles))
+			{
+				InOutIo.m_Mem.FireBeamBoundary(Cycles);
+			}
+			if (UNLIKELY(InOutIo.m_Mem.IsRasterTimelineEnabled()))
+			{
+				InOutIo.m_Mem.NoteBorderChange(Cycles, uint8_t(Value & 0x07));
+			}
+		}
 		InOutIo.m_Mem.SetBorderColour(Value);
 		return;
 	}
@@ -1298,6 +1326,20 @@ inline uint8_t ReadIoPort(IoContext& InOutIo, uint16_t Port)
 		{
 			return V;
 		}
+	}
+	// Pulse-mode tape (--tap-mode pulse): bit 6 of port $FE is the EAR input.
+	// The keyboard rows still come from the input script; only bit 6 is the
+	// tape's, sampled at this read's emulated wall time. This is the whole
+	// loading path in that mode - the ROM's LD-BYTES does the rest.
+	if (UNLIKELY(InOutIo.m_Tape != nullptr && InOutIo.m_Tape->IsPulseMode()) && (Port & 0xFF) == 0xFE)
+	{
+		uint8_t V = 0xFF;
+		if (InOutIo.m_Input && InOutIo.m_Input->HasScript())
+		{
+			InOutIo.m_Input->MaybeReadPort(Port, V);
+		}
+		const uint64_t Cycles = InOutIo.m_Cpu ? InOutIo.m_Cpu->m_Cycles : 0;
+		return uint8_t((V & ~0x40) | InOutIo.m_Tape->EarBit(Cycles, InOutIo.WallNanosNow(Cycles)));
 	}
 	if (InOutIo.m_Input && InOutIo.m_Input->HasScript())
 	{
@@ -1427,14 +1469,62 @@ inline uint8_t ReadIoPort(IoContext& InOutIo, uint16_t Port)
 
 void EnableFrameInterrupts(Z80State& InOutCpu, uint64_t FrameIntPeriodTStates)
 {
+	InOutCpu.m_FrameIntSubcycle = 0;
 	InOutCpu.m_FrameIntPeriod = FrameIntPeriodTStates;
 	InOutCpu.m_NextFrameIntCycle = InOutCpu.m_Cycles + FrameIntPeriodTStates;
 }
 
 void DisableFrameInterrupts(Z80State& InOutCpu)
 {
+	InOutCpu.m_FrameIntSubcycle = 0;
 	InOutCpu.m_FrameIntPeriod = 0;
 	InOutCpu.m_NextFrameIntCycle = UINT64_MAX;
+}
+
+void RescaleVideoClock(IoContext& Io, double OldMhz, double NewMhz)
+{
+	Z80State& Cpu = *Io.m_Cpu;
+	if (!Cpu.m_FrameIntPeriod || OldMhz == NewMhz)
+	{
+		return;
+	}
+	const uint64_t Now = Cpu.m_Cycles;
+	if (Io.m_Beam) Io.m_Beam->FlushTo(Io.m_Mem, Io.m_Sprites, Now);
+	const uint16_t OldSubcycle = Cpu.m_FrameIntSubcycle;
+	const auto Scale = [=](uint64_t N) { return uint64_t(double(N) * NewMhz / OldMhz + 0.5); };
+	const auto Deadline = [=](uint64_t D)
+	{
+		if (D == UINT64_MAX) return D;
+		if (D >= Now) return Now + Scale(D - Now);
+		const uint64_t Ago = Scale(Now - D);
+		return Ago > Now ? uint64_t(0) : Now - Ago;
+	};
+	const auto FrameDeadline = [=](uint64_t D, uint16_t& Subcycle)
+	{
+		if (D == UINT64_MAX) return D;
+		const int64_t Left = D >= Now ? int64_t(D - Now) : -int64_t(Now - D);
+		const int64_t Q = int64_t((double(Left * 65536 - OldSubcycle)) * NewMhz / OldMhz);
+		const int64_t Rounded = Q >= 0 ? (Q + 65535) / 65536 : Q / 65536;
+		Subcycle = uint16_t(Rounded * 65536 - Q);
+		return Rounded < 0 && uint64_t(-Rounded) > Now ? uint64_t(0) : uint64_t(int64_t(Now) + Rounded);
+	};
+	Cpu.m_FrameIntPeriod = Scale(Cpu.m_FrameIntPeriod);
+	Cpu.m_NextFrameIntCycle = FrameDeadline(Cpu.m_NextFrameIntCycle, Cpu.m_FrameIntSubcycle);
+	Cpu.m_IntWindow = Scale(Cpu.m_IntWindow);
+	if (Io.m_NextBeamFrameCycle != 0)
+	{
+		uint16_t Unused;
+		Io.m_NextBeamFrameCycle = FrameDeadline(Io.m_NextBeamFrameCycle, Unused);
+	}
+	if (Cpu.m_bLineIntEnabled) Cpu.m_NextLineIntCycle = Deadline(Cpu.m_NextLineIntCycle);
+	Io.m_Mem.SetFrameIntPeriodHint(Cpu.m_FrameIntPeriod);
+	Io.m_Mem.SetFrameIntPhase(Cpu.m_NextFrameIntCycle % Cpu.m_FrameIntPeriod);
+	if (Io.m_Beam)
+		Io.m_Beam->Reclock(Cpu.m_FrameIntPeriod, Io.m_Mem.FrameOriginFor(Now, Cpu.m_FrameIntPeriod));
+	auto& Copper = Io.m_Mem.Copper();
+	Copper.m_NextFireCycle = Deadline(Copper.m_NextFireCycle);
+	Copper.m_FrameOrigin = Io.m_Mem.FrameOriginFor(Now, Cpu.m_FrameIntPeriod);
+	Cpu.m_NextEventCycle = Now;
 }
 
 void EnablePsgTicks(Z80State& InOutCpu, uint64_t PsgTickPeriodTStates)
@@ -1492,6 +1582,9 @@ static RunSummary RunUntilImpl(Z80State& InOutCpu, IoContext& InOutIo, uint64_t&
 	const bool bInputLog = InOutIo.m_bInputLog;
 	[[maybe_unused]] const uint16_t UntilPcTarget = InOutIo.m_UntilPc; // used only when Pol::bBreak (--until-pc)
 	[[maybe_unused]] const int32_t UntilPcPage = InOutIo.m_UntilPcPage;
+	[[maybe_unused]] const bool bUntilPc = InOutIo.m_bUntilPc; // the same arm also serves --span-stats
+	[[maybe_unused]] SpanStats* const Spans = InOutIo.m_SpanStats;
+	[[maybe_unused]] const uint8_t* const SpanWatch = Spans ? Spans->Watch.data() : nullptr;
 
 	RunResult Result = RunResult::kRunResultBudgetReached;
 	// Contention banked at the top of this iteration (0 when none is armed);
@@ -1563,10 +1656,16 @@ static RunSummary RunUntilImpl(Z80State& InOutCpu, IoContext& InOutIo, uint64_t&
 				// finish scanning up to the capture boundary before selecting
 				// the completed image. Otherwise a quiet frame repeats the
 				// preceding image until the next display write flushes the beam.
-				if (Mem.HasBeamBoundaryHook() && Mem.IsBeamArmed(InOutCpu.m_Cycles))
+				// The frame ends at its scheduled cycle, not wherever the CPU landed: a
+				// halted CPU wakes up to 3 T after the interrupt (the straddling NOP runs
+				// out) and an instruction may run past the boundary, and neither may
+				// pull the next frame's first copper moves or writes into this one.
+				const uint64_t EmitAt = std::min(InOutCpu.m_Cycles, InOutIo.m_Video->m_NextEmitCycle);
+				if (Mem.HasBeamBoundaryHook() && Mem.IsBeamArmed(EmitAt))
 				{
-					Mem.FireBeamBoundary(InOutCpu.m_Cycles);
+					Mem.FireBeamBoundary(EmitAt);
 				}
+				Mem.SetRasterTimelineNow(EmitAt); // the classic encoders' frame
 				std::string Error;
 				if (!EmitVideoFrame(*InOutIo.m_Video, Mem, InOutIo.m_Sprites, InOutIo.m_Beam, Error))
 				{
@@ -1919,14 +2018,11 @@ static RunSummary RunUntilImpl(Z80State& InOutCpu, IoContext& InOutIo, uint64_t&
 				}
 #endif
 
-				// Pixel-accurate: track the live interrupt phase so the copper
-				// and the beam drawer anchor their frame origin to the ACTUAL
-				// interrupt (which drifts during the dot command's setup, then
-				// stabilises once it HALTs per frame). This is what puts the ISR
-				// in the top border rather than on a visible scanline.
+				// The ULA frame starts at the interrupt deadline, independently
+				// of when the CPU finishes its current instruction and accepts it.
 				if (Mem.IsPixelAccurate() && InOutCpu.m_FrameIntPeriod)
 				{
-					Mem.SetFrameIntPhase(InOutCpu.m_Cycles % InOutCpu.m_FrameIntPeriod);
+					Mem.SetFrameIntPhase(InOutCpu.m_NextFrameIntCycle % InOutCpu.m_FrameIntPeriod);
 				}
 				if (InOutIo.m_IrqDiagnostics)
 				{
@@ -2223,16 +2319,24 @@ static RunSummary RunUntilImpl(Z80State& InOutCpu, IoContext& InOutIo, uint64_t&
 					Result = RunResult::kRunResultHaltedInterruptsDisabled;
 					goto done;
 				}
-				const uint64_t Skipped = Deadline - InOutCpu.m_Cycles;
 				// R counts the halt's 4T NOPs from where it began, so a halt cut
 				// into several skips (deadlines, a budget, a dump and resume)
 				// advances it exactly as one skip would
 				const uint64_t Start = InOutCpu.m_HaltStartCycle <= InOutCpu.m_Cycles ? InOutCpu.m_HaltStartCycle
-																					   : InOutCpu.m_Cycles;
-				const uint64_t Nops = (Deadline - Start) / 4 - (InOutCpu.m_Cycles - Start) / 4;
+																			   : InOutCpu.m_Cycles;
+				// The Z80 samples INT at the end of an M1 cycle, so the NOP that straddles
+				// the deadline runs to completion: the CPU wakes at the end of that 4 T
+				// slot (0..3 T past the deadline) and R counts every slot begun.
+				// Only a real wake source rounds up; a budget, capture or tick deadline
+				// merely pauses the halt mid-slot, and the Start-relative count below
+				// keeps the slot from being counted twice when the skip resumes.
+				const bool bWakeDeadline = Deadline == InOutCpu.m_NextFrameIntCycle || Deadline == CtcFire ||
+										   Deadline == InOutCpu.m_NextLineIntCycle || Deadline == InOutCpu.m_NextUartPollCycle;
+				const uint64_t Wake = bWakeDeadline ? Start + ((Deadline - Start + 3) / 4) * 4 : Deadline;
+				const uint64_t Nops = (Wake - Start + 3) / 4 - (InOutCpu.m_Cycles - Start + 3) / 4;
 				InOutCpu.R = uint8_t((InOutCpu.R & 0x80) | (uint8_t((uint32_t(InOutCpu.R) + Nops) & 0x7F)));
-				InOutCpu.m_HaltCycles += Skipped;
-				InOutCpu.m_Cycles = Deadline;
+				InOutCpu.m_HaltCycles += Wake - InOutCpu.m_Cycles;
+				InOutCpu.m_Cycles = Wake;
 			}
 			else
 			{
@@ -2304,23 +2408,30 @@ static RunSummary RunUntilImpl(Z80State& InOutCpu, IoContext& InOutIo, uint64_t&
 			continue;
 		}
 
-		// .tap ROM-trap instant load. Fires at LD-BYTES ($0556); the current
-		// tape block is copied to (IX) per A/DE and the routine's RET is
-		// simulated with the carry flag reflecting success. Only active when a
-		// tape is mounted and the ROM is actually mapped at $0556 (a program
-		// that put RAM there is running its own loader, not the ROM one).
-		// The ROM check is "the HOME ROM is mapped here", not merely "some ROM
-		// is". On a 2068 the SCLD can page the EXROM over chunk 0, and EXROM
-		// $0556 is ordinary code with nothing to do with LD-BYTES - trapping it
-		// pops whatever happens to be on the stack into PC and resets the
-		// machine. That only became reachable once $F4 banking existed.
-		if (UNLIKELY(InOutIo.m_Tape && InOutCpu.PC == 0x0556))
+		// Sinclair LD-BYTES. Some loaders perform EX AF,AF' themselves and
+		// jump to $055E to keep interrupts running. Let the ROM push its own
+		// cleanup address ($053F) before trapping the first EAR read at $0562.
+		if (UNLIKELY(InOutIo.m_Tape && (InOutCpu.PC == 0x0556 || InOutCpu.PC == 0x0562) &&
+					 !InOutIo.m_Tape->IsPulseMode()))
 		{
 			const MemoryBus::Page8KInfo Chunk0 = Mem.Page8KAt(0);
 			if (Chunk0.m_bIsRom && Chunk0.m_Index != kRomPageTimexEx)
 			{
-				InOutIo.m_Tape->HandleLdBytes(InOutCpu, Mem);
-				continue;
+				if (InOutCpu.PC == 0x0556)
+				{
+					InOutIo.m_Tape->HandleLdBytes(InOutCpu, Mem, InOutCpu.AF);
+					continue;
+				}
+				// Identify LD HL,$053F / PUSH HL / IN A,($FE) in the mapped
+				// ROM. Other ROMs have unrelated code at the same address.
+				constexpr auto Peek = MemoryBus::Access::kAccessFast;
+				if (Mem.Rd16<Peek>(0x055E) == 0x3F21 && Mem.Rd16<Peek>(0x0560) == 0xE505 &&
+					Mem.Rd16<Peek>(0x0562) == 0xFEDB)
+				{
+					const bool bCheckFlag = (InOutCpu.AFp & kFlagZ) == 0;
+					InOutIo.m_Tape->HandleLdBytes(InOutCpu, Mem, InOutCpu.AFp, bCheckFlag);
+					continue;
+				}
 			}
 		}
 
@@ -2335,12 +2446,12 @@ static RunSummary RunUntilImpl(Z80State& InOutCpu, IoContext& InOutIo, uint64_t&
 		// to hold *a* ROM, it must hold the EXROM specifically. With the Home
 		// ROM mapped there $00FC is unrelated code, and the pager swaps the two
 		// constantly.
-		if (UNLIKELY(InOutIo.m_Tape && InOutCpu.PC == 0x00FC && Mem.IsTimex2068()))
+		if (UNLIKELY(InOutIo.m_Tape && InOutCpu.PC == 0x00FC && Mem.IsTimex2068() && !InOutIo.m_Tape->IsPulseMode()))
 		{
 			const MemoryBus::Page8KInfo Chunk0 = Mem.Page8KAt(0);
 			if (Chunk0.m_bIsRom && Chunk0.m_Index == kRomPageTimexEx)
 			{
-				InOutIo.m_Tape->HandleLdBytes(InOutCpu, Mem);
+				InOutIo.m_Tape->HandleLdBytes(InOutCpu, Mem, InOutCpu.AF);
 				continue;
 			}
 		}
@@ -2415,7 +2526,13 @@ static RunSummary RunUntilImpl(Z80State& InOutCpu, IoContext& InOutIo, uint64_t&
 		// the whole block folds away, so the common path pays nothing.
 		if constexpr (Pol::bBreak)
 		{
-			if (InOutCpu.PC == UntilPcTarget && (UntilPcPage < 0 || Mem.Phys8KPageAt(InOutCpu.PC) == UntilPcPage))
+			// A span boundary is noted first, so a span may end at the breakpoint.
+			if (SpanWatch && SpanWatch[InOutCpu.PC])
+			{
+				Spans->Hit(InOutCpu, InOutIo);
+			}
+			if (bUntilPc && InOutCpu.PC == UntilPcTarget &&
+				(UntilPcPage < 0 || Mem.Phys8KPageAt(InOutCpu.PC) == UntilPcPage))
 			{
 				Result = RunResult::kRunResultReachedPc;
 				goto done;
@@ -4187,7 +4304,8 @@ RunSummary RunUntil(Z80State& InOutCpu, IoContext& InOutIo, uint64_t& InOutBudge
 	// tests for any of them. Only the combinations that can occur are named, so
 	// the binary does not grow with the unused corners of the policy space.
 	const bool bNext = InOutIo.m_Mem.IsNext();
-	const bool bBreak = InOutIo.m_bUntilPc; // --until-pc: the breakpoint check exists only in this arm
+	// --until-pc and --span-stats: the per-instruction PC check exists only in this arm
+	const bool bBreak = InOutIo.m_bUntilPc || InOutIo.m_SpanStats != nullptr;
 	// Plain run = the common case: nothing per-access is armed. Chosen ONCE here;
 	// the plain dispatcher has no coverage/contention/watch/beam/video checks in
 	// its hot path at all. --dispatch full forces the general one (equivalence

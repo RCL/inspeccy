@@ -375,6 +375,7 @@ bool WriteStatusJson(const StatusReport& R, const char* Path, std::string& OutEr
 		CloseObject(J, true);
 	}
 
+	if (!R.m_SpanStatsJson.empty()) J += "  \"span_stats\": " + R.m_SpanStatsJson + ",\n";
 	OpenObject(J, "interrupts");
 	if (!R.m_IrqDiagnosticsJson.empty()) J += "    \"diagnostics\": " + R.m_IrqDiagnosticsJson + ",\n";
 	IndentAppendUint(J, "accepted", R.m_InterruptsAccepted, true);

@@ -113,6 +113,49 @@ static bool TestLoResDisplayFile()
     return matches(40, 40, false) && matches(40, 216, true);
 }
 
+static bool TestClassicUlaFetch()
+{
+    for (int timing : {1, 2, 3, 4}) for (bool shadow : {false, true}) {
+        auto mem = std::make_unique<MemoryBus>();
+        mem->SetIsNext(true);
+        mem->Map128K(shadow ? 15 : 0, false);
+        mem->WriteNextReg(0x03, uint8_t(0x80 | (timing << 4)));
+        mem->WriteNextReg(0x05, 0);
+        mem->WriteNextReg(0x15, 0);
+        mem->WriteNextReg(0x43, 0);
+        std::fill_n(mem->Ram16KBank(shadow ? 7 : 5), 6144, uint8_t(0xff));
+        std::fill_n(mem->Ram16KBank(shadow ? 7 : 5) + 6144, 768, uint8_t(7));
+        const uint64_t line = timing == 2 || timing == 3 ? 228 : 224;
+        const uint64_t period = line * (timing == 4 ? 320 : timing == 1 ? 312 : 311);
+        const uint64_t paper = line * (timing == 4 ? 80 : timing == 1 ? 64 : 63) + (timing == 4 ? 68 : 0);
+        uint64_t cycle = 0;
+        mem->SetCyclePtr(&cycle);
+        mem->SetFrameIntPeriodHint(period);
+        BeamDrawer beam;
+        beam.Configure(period, 312, 64);
+        struct Context { BeamDrawer* b; MemoryBus* m; } ctx{&beam, mem.get()};
+        mem->SetBeamBoundaryHook([](void* p, uint64_t c) {
+            auto& x = *static_cast<Context*>(p); x.b->FlushTo(*x.m, nullptr, c);
+        }, &ctx);
+        beam.FlushTo(*mem, nullptr, 0);
+        // Attr fetch is paper-7. This instruction starts before that fetch,
+        // but its modeled bus write (start+8) lands just after it. The whole
+        // first cell stays white; the next raster row must use red.
+        cycle = paper - 14;
+        mem->Wr(shadow ? 0xd800 : 0x5800, 2);
+        beam.FlushTo(*mem, nullptr, period);
+        std::vector<uint8_t> pixels(320 * 256 * 3);
+        if (!beam.CopyCompletedBgr(pixels.data(), 960)) return false;
+        for (int x = 32; x < 40; ++x) {
+            const auto* first = &pixels[(32 * 320 + x) * 3];
+            const auto* next = &pixels[(33 * 320 + x) * 3];
+            if (first[0] == 0 || first[0] != first[1] || first[1] != first[2] ||
+                next[0] || next[1] || next[2] == 0) return false;
+        }
+    }
+    return true;
+}
+
 // Exercise a display register write at a known raster position, then the
 // top-down live-frame API. This must retain the split after the register is
 // changed again in the following, incomplete frame.
@@ -157,5 +200,6 @@ int main()
     if (beam.CopyCompletedBgr(frame.data(), 959) || beam.CopyCompletedBgr(nullptr, pitch)) return 7;
     if (!TestSpriteSpans()) return 8;
     if (!TestLoResDisplayFile()) return 9;
+    if (!TestClassicUlaFetch()) return 10;
     puts("PASS: beam split, completed-frame isolation, orientation, stride and sprite spans");
 }

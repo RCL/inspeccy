@@ -18,15 +18,22 @@ Use the narrowest experiment that can settle the question: batch memory/CPU
 assertions for logic, device observations for hardware state, a stopped-state
 report for mapping/stack context, IRQ diagnostics for missed pulses or a busy
 reentry guard. Read [the CLI recipes](references/experiments.md) for syntax.
-Batch dependent steps into one execution; request a dump when the next experiment
-needs to resume or branch from that state. Retain full traces as files and query
+Batch dependent steps into one execution. Use native `let`/`expect` for counter
+deltas, flags and timing limits, `fill` for fixture RAM, and `checkpoint` when
+the next experiment needs to resume or branch. Use `capture` for images at
+selected steps. Check the corresponding `batch_*_version` capabilities first.
+Keep dump decoding, symbol resolution and manifest validation in the executable;
+the agent workflow needs JSON and the CLI, without a Python adapter.
+Retain full traces as files and query
 the relevant span when compact reports are insufficient.
 
 Bind symbolic operations to a manifest produced from one successful build. A
 stale-state error is evidence to repair the fixture/build pairing. Use the
 explicit mismatch override only for an intentional experiment and explain it.
 Physical pages are 8K; a snapshot's `bank_N` is 16K. Address-only EQU symbols do
-not supply a physical page. Do not guess a page for banked or self-modifying code.
+not supply a physical page. Supply batch `symbol_slots` only when the project's
+mapping establishes an unbanked symbol's physical page; this does not change
+hardware paging. Do not guess a page for banked or self-modifying code.
 
 A stack word resembling a label is only a candidate address. Current mappings
 do not establish the mapping at a previous call. IRQ expiry means the CPU did

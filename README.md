@@ -1,4 +1,4 @@
-# Inspeccy 1.0.0
+# Inspeccy
 
 Inspeccy runs ZX Spectrum programs from the command line and records what
 happened. Use it to reproduce a bug, inspect a stopped program, compare
@@ -81,15 +81,17 @@ need the appropriate system ROMs; TR-DOS also needs its disk ROM.
 ## Debug a program
 
 A [JSON batch](docs/batch.md) can patch memory, run for a bounded time, call
-routines and check results in one process. A build manifest pairs an image
+routines, assert counter deltas or timing limits, and save captures and resumable
+checkpoints in one process. A build manifest pairs an image
 with its sjasmplus symbols, so symbolic checks can reject a mismatched build.
 [Diagnostics](docs/diagnostics.md) report the current mapping, selected device
-state and interrupt events without requiring a full trace.
+state, interrupt events and the time spent between two program locations
+without requiring a full trace.
 
-The [tools guide](tools/README.md) covers assembly queries, manifests, Python
-adapters and capture helpers. Optional [skills for Codex and Claude Code](plugins/inspeccy-skills/README.md)
+The [tools guide](tools/README.md) covers assembly queries, manifests, native
+batch workflows. Optional [skills for Codex and Claude Code](plugins/inspeccy-skills/README.md)
 use these same command-line interfaces. They require an installed Inspeccy
-executable; no MCP server is needed.
+executable; no Python runtime or MCP server is needed for those workflows.
 
 ## Source layout
 
@@ -102,7 +104,7 @@ executable; no MCP server is needed.
 | `inspeccy-emul/` | SDL frontend and platform packaging |
 | `companions/` | Image/audio comparison tools and a NextPi supervisor shim |
 | `tests/` | C++ checks, Python tests, assembly cases and documented fixtures |
-| `tools/` | Development and capture scripts |
+| `tools/` | Emulator maintenance scripts and skill installer |
 | `plugins/` | Agent skill packages |
 | `docs/` | User and interface guides |
 

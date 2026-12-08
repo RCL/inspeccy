@@ -336,6 +336,10 @@ struct MemoryBus final
 	{
 		const uint8_t Old = m_ScldMode;
 		m_ScldMode = V;
+		if (m_RasterTimeline.m_bEnabled && m_CyclePtr && ((Old ^ V) & 0x3F) != 0)
+		{
+			NoteScreenEvent(*m_CyclePtr, kScreenEventScld, 0, 0, Old, V); // display mode or hi-res colour
+		}
 		// The Next exposes port $FF bits 5:0 as NR $69 bits 5:0 (nextreg.txt:
 		// "Port 0xFF bits 5:0 alias (Timex display modes)"), so an OUT to $FF
 		// has to show up there too. Bits 7:6 of NR $69 are the L2-enable and
@@ -684,7 +688,7 @@ struct MemoryBus final
 		uint64_t m_NextRegReadHist[256] = {};
 		std::map<uint16_t, uint64_t> m_UnhandledPortReads;
 		std::map<uint16_t, uint64_t> m_UnhandledPortWrites;
-		uint64_t m_FrameIntPhase = 0; // as last sampled (where the CPU took the interrupt)
+		uint64_t m_FrameIntPhase = 0; // scheduled ULA interrupt phase, independent of CPU acceptance
 		uint64_t m_MmuWriteCycle[8] = {}; // the last NR $50-$57 write per slot
 		uint16_t m_MmuWritePc[8] = {};
 		uint8_t m_MmuWriteOld[8] = {};
@@ -1100,6 +1104,172 @@ struct MemoryBus final
 	{
 		return m_bPixelAccurate;
 	}
+	// --- Border timeline (machines without the beam drawer) ---
+	// The 48K/128K/Timex frame encoders have no beam drawer: left alone they
+	// paint one border colour and the end-of-frame screen memory. For effects
+	// that change within a frame - the tape loader's stripes, raster bars,
+	// attribute multicolour, split screens, a mid-frame screen-bank or SCLD
+	// mode switch - the bus records every border change, every changed byte
+	// of the screen banks (5 and 7) and every display-mode port change with
+	// its cycle, and the encoders paint the last complete frame before the
+	// capture cycle in beam order from the records (bmp.cpp
+	// PaintBorderTimeline / PaintScreenTimeline). main enables it for
+	// pixel-accurate runs on those machines; the Next renders through the
+	// beam drawer instead.
+	struct BorderEvent
+	{
+		uint64_t m_Cycle;
+		uint8_t m_Colour;
+	};
+	enum ScreenEventKind : uint8_t
+	{
+		kScreenEventWrite = 0, // a byte of bank 5 or 7 changed
+		kScreenEventScld = 1, // port $FF: Timex display mode and hi-res colour
+		kScreenEventPaging = 2, // port $7FFD: bit 3 picks the 128K screen bank
+	};
+	struct ScreenEvent
+	{
+		uint64_t m_Cycle;
+		uint16_t m_Offset; // write: offset in the 16K bank
+		uint8_t m_Bank; // write: 5 or 7
+		uint8_t m_Kind; // ScreenEventKind
+		uint8_t m_Old; // the value before: the painter undoes back to the frame start
+		uint8_t m_Value;
+	};
+	struct RasterTimeline
+	{
+		bool m_bEnabled = false;
+		uint64_t m_Period = 0; // frame interrupt period, T-states
+		int m_LinesPerFrame = 312;
+		int m_TopBorderLines = 64; // raster lines from the interrupt to paper row 0
+		int m_PaperOffsetT = 0; // T from the interrupt to the paper-left phase of line 0 (Pentagon 68)
+		uint64_t m_Now = 0; // the capture cycle; the caller sets it before encoding
+		uint8_t m_BaseColour = 7; // the border colour before the first event
+		std::vector<BorderEvent> m_Events; // ascending cycles
+		std::vector<ScreenEvent> m_Screen; // ascending cycles
+		size_t m_ScreenPruneAt = 65536; // see NoteScreenEvent
+	};
+	void EnableRasterTimeline(uint64_t Period, int LinesPerFrame, int TopBorderLines, int PaperOffsetT = 0)
+	{
+		m_RasterTimeline.m_bEnabled = Period != 0 && LinesPerFrame > 0;
+		m_RasterTimeline.m_Period = Period;
+		m_RasterTimeline.m_LinesPerFrame = LinesPerFrame;
+		m_RasterTimeline.m_TopBorderLines = TopBorderLines;
+		m_RasterTimeline.m_PaperOffsetT = PaperOffsetT;
+		m_RasterTimeline.m_BaseColour = m_BorderColour;
+		m_RasterTimeline.m_Events.clear();
+		m_RasterTimeline.m_Screen.clear();
+		m_RasterTimeline.m_ScreenPruneAt = 65536;
+	}
+	bool IsRasterTimelineEnabled() const
+	{
+		return m_RasterTimeline.m_bEnabled;
+	}
+	// The cycle counter is instruction-granular: a write is stamped with the
+	// cycle its instruction started on, while the Z80 puts the byte (or the
+	// port value) on the bus in a later machine cycle - T 4-6 of ld (hl),r,
+	// T 7-10 of out (n),a, T 8-10 of push's second byte and of ldir, T 10-12
+	// of ld (nn),a. The timeline adds this typical latency so a write that
+	// races the beam lands where it does on hardware; calibrated against
+	// Fuse's machine-cycle timing on an attribute race (tests/python/
+	// test_attr_race.py's program): the tear is in the same cell.
+	static constexpr uint64_t kWriteLatencyT = 8;
+	// Called by the ULA port write, before the colour lands, only when it changes.
+	void NoteBorderChange(uint64_t Cycle, uint8_t Colour)
+	{
+		Cycle += kWriteLatencyT;
+		std::vector<BorderEvent>& E = m_RasterTimeline.m_Events;
+		if (E.size() >= 262144)
+		{
+			// A run that never encodes a frame (no --video-out, the screenshot
+			// at the end) would grow this without bound: keep the newest half.
+			m_RasterTimeline.m_BaseColour = E[E.size() / 2 - 1].m_Colour;
+			E.erase(E.begin(), E.begin() + long(E.size() / 2));
+		}
+		E.push_back(BorderEvent{Cycle, uint8_t(Colour & 0x07)});
+	}
+	// Called by the write path before the byte lands, only when it changes.
+	// Only RAM counts: a DOCK chunk mapped over $4000 is not the screen.
+	void NoteScreenWrite(uint64_t Cycle, const uint8_t* Target, uint16_t SlotOffset, uint8_t Value)
+	{
+		if (Target < m_Ram.data() || Target >= m_Ram.data() + m_Ram.size())
+		{
+			return;
+		}
+		const int Page8K = int((Target - m_Ram.data()) / kSlotSize);
+		if (Page8K != 10 && Page8K != 11 && Page8K != 14 && Page8K != 15)
+		{
+			return; // banks 5 and 7 only
+		}
+		NoteScreenEvent(Cycle, kScreenEventWrite, uint8_t(Page8K / 2),
+						uint16_t(SlotOffset + ((Page8K & 1) ? kSlotSize : 0)), *Target, Value);
+	}
+	// Port $7FFD, after the latch moved: a screen-bank switch is a mode event.
+	void NoteScreenPaging(uint8_t Old)
+	{
+		if (m_RasterTimeline.m_bEnabled && m_CyclePtr && ((Old ^ m_Port7FFD) & 0x08) != 0)
+		{
+			NoteScreenEvent(*m_CyclePtr, kScreenEventPaging, 0, 0, Old, m_Port7FFD);
+		}
+	}
+	void NoteScreenEvent(uint64_t Cycle, uint8_t Kind, uint8_t Bank, uint16_t Offset, uint8_t Old, uint8_t Value,
+		uint64_t LatencyT = kWriteLatencyT)
+	{
+		Cycle += LatencyT;
+		std::vector<ScreenEvent>& E = m_RasterTimeline.m_Screen;
+		// A debugger patch is instantaneous, after any write just executed.
+		// Keep it after that instruction's modelled bus latency as well.
+		if (!LatencyT && !E.empty())
+		{
+			Cycle = std::max(Cycle, E.back().m_Cycle);
+		}
+		if (E.size() >= m_RasterTimeline.m_ScreenPruneAt)
+		{
+			// Nothing before the last complete frame is ever painted; a run that
+			// never encodes a frame would otherwise grow this without bound. The
+			// threshold doubles past a frame pair that is busier than that, so a
+			// heavy writer prunes in amortised constant time.
+			const uint64_t Origin = FrameOriginFor(Cycle, m_RasterTimeline.m_Period);
+			PruneRasterTimeline(Origin >= m_RasterTimeline.m_Period ? Origin - m_RasterTimeline.m_Period : 0);
+			m_RasterTimeline.m_ScreenPruneAt = std::max<size_t>(65536, E.size() * 2);
+		}
+		E.push_back(ScreenEvent{Cycle, Offset, Bank, Kind, Old, Value});
+	}
+	void SetRasterTimelineNow(uint64_t Cycle)
+	{
+		m_RasterTimeline.m_Now = Cycle;
+	}
+	const RasterTimeline& GetRasterTimeline() const
+	{
+		return m_RasterTimeline;
+	}
+	// Drop the records before Before (the last border colour becomes the base).
+	// The encoders call it for the frame they have painted; const because they
+	// take the bus const, and it changes nothing an encoder can see.
+	void PruneRasterTimeline(uint64_t Before) const
+	{
+		std::vector<BorderEvent>& E = m_RasterTimeline.m_Events;
+		size_t N = 0;
+		while (N < E.size() && E[N].m_Cycle < Before)
+		{
+			++N;
+		}
+		if (N > 0)
+		{
+			m_RasterTimeline.m_BaseColour = E[N - 1].m_Colour;
+			E.erase(E.begin(), E.begin() + long(N));
+		}
+		std::vector<ScreenEvent>& S = m_RasterTimeline.m_Screen;
+		size_t M = 0;
+		while (M < S.size() && S[M].m_Cycle < Before)
+		{
+			++M;
+		}
+		if (M > 0)
+		{
+			S.erase(S.begin(), S.begin() + long(M));
+		}
+	}
 	// FrameIntPeriod hint (mirrors Z80State::FrameIntPeriod) so WriteNextReg can
 	// detect frame boundaries for the timeline without reaching into the CPU.
 	void SetFrameIntPeriodHint(uint64_t P)
@@ -1211,7 +1381,7 @@ struct MemoryBus final
 	// ---- Coarse contention (see ContentionKind/ContentionWindow in z80.h).
 	// Kind: 0 = off, 1 = $4000-$7FFF (48K/Timex), 2 = 128K rule (bank 5 +
 	// odd bank at $C000), 3 = +2A/+3, 4 = Next (one wait state per memory
-	// read at 28 MHz, nothing else). Requires SetCyclePtr and the CPU's
+	// read at 28 MHz, selected ULA contention at 3.5 MHz). Requires SetCyclePtr and the CPU's
 	// frame-interrupt scheduler fields for the beam-window test. The penalty
 	// accrues into a mutable counter during Rd/Wr; the dispatcher drains it
 	// into Cpu.Cycles once per instruction (coarse by design).
@@ -1289,7 +1459,8 @@ struct MemoryBus final
 	bool IsDiagnosticFree() const
 	{
 		return m_Coverage == nullptr && m_WatchPage8K < 0 &&
-			   (m_InvariantReadOnly == nullptr || m_InvariantReadOnly->empty()) && m_BeamBoundaryHook == nullptr
+			   (m_InvariantReadOnly == nullptr || m_InvariantReadOnly->empty()) && m_BeamBoundaryHook == nullptr &&
+			   !m_RasterTimeline.m_bEnabled
 #if INSPECCY_TRACE_SUPPORT
 			   && m_OnWrite == nullptr
 #endif
@@ -1304,11 +1475,11 @@ struct MemoryBus final
 
 	// Is the 8K physical page currently DISPLAYED (so a write to it can affect a
 	// not-yet-scanned pixel and must fire a beam boundary)? Bank 5 (ULA/LoRes)
-	// = pages 10/11; Layer 2 = up to 10 pages from the NR $12 base (covers
+	// = pages 10/11, shadow ULA bank 7 = pages 14/15; Layer 2 = up to 10 pages from the NR $12 base (covers
 	// 256/320/640). A superset - over-firing is correct, just slower.
 	bool IsWatchedPhysPage(int Page8K) const
 	{
-		if (Page8K == 10 || Page8K == 11)
+		if (Page8K == 10 || Page8K == 11 || Page8K == 14 || Page8K == 15)
 		{
 			return true;
 		}
@@ -1371,6 +1542,10 @@ struct MemoryBus final
 
 	void AccrueContention(uint16_t Addr, bool bWrite) const
 	{
+		int Kind = m_ContKind;
+		int32_t Line0 = m_ContLine0;
+		uint32_t TperLine = m_ContTperLine;
+		bool bTarget;
 		if (m_ContKind == 4)
 		{
 			// Next: +1 T on every memory read at 28 MHz (see ContentionKind).
@@ -1379,16 +1554,32 @@ struct MemoryBus final
 			{
 				++m_ContentionPenalty;
 			}
-			return;
+			// Turbo disables classic contention. At 3.5 MHz NR03 chooses
+			// the ULA; NR08 bit 6 explicitly disables its contention.
+			const int Timing = (m_NextRegs[0x03] >> 4) & 7;
+			if (m_NextCpuSpeed != 0 || (m_NextRegs[0x08] & 0x40) || Timing == 4)
+			{
+				return;
+			}
+			Kind = Timing == 1 ? 1 : Timing == 2 ? 2 : 3;
+			Line0 = Kind == 1 ? 8944 : Kind == 2 ? 8874 : 8877;
+			TperLine = Kind == 1 ? 224 : 228;
+			const auto Page = Page8KAt(Addr);
+			const int Bank = Page.m_Index / 2;
+			bTarget = !Page.m_bIsRom && Bank < 8 &&
+				(Kind == 1 ? Bank == 5 : Kind == 2 ? (Bank & 1) != 0 : Bank >= 4);
 		}
-		bool bTarget = (Addr & 0xC000) == 0x4000;
-		if (m_ContKind == 2 && !bTarget)
+		else
 		{
-			bTarget = ((Addr & 0xC000) == 0xC000) && (m_Port7FFD & 0x01);
-		}
-		else if (m_ContKind == 3 && !bTarget) // +2A/+3: banks 4-7 contended at $C000
-		{
-			bTarget = ((Addr & 0xC000) == 0xC000) && (m_Port7FFD & 0x04);
+			bTarget = (Addr & 0xC000) == 0x4000;
+			if (Kind == 2 && !bTarget)
+			{
+				bTarget = ((Addr & 0xC000) == 0xC000) && (m_Port7FFD & 0x01);
+			}
+			else if (Kind == 3 && !bTarget) // +2A/+3: banks 4-7 contended at $C000
+			{
+				bTarget = ((Addr & 0xC000) == 0xC000) && (m_Port7FFD & 0x04);
+			}
 		}
 		if (!bTarget || !m_ContNextPtr || !m_ContPeriodPtr || !m_CyclePtr)
 		{
@@ -1407,7 +1598,7 @@ struct MemoryBus final
 			return; // pre-arm window; nothing to anchor on
 		}
 		const int64_t P = int64_t((Now - LastStart) % Period);
-		const uint32_t Delay = ContendPattern(P, m_ContLine0, m_ContTperLine, m_ContKind == 3);
+		const uint32_t Delay = ContendPattern(P, Line0, TperLine, Kind == 3);
 		if (Delay != 0)
 		{
 			m_ContentionPenalty += Delay;
@@ -1428,6 +1619,7 @@ struct MemoryBus final
 	SpritesState* m_Sprites = nullptr; // non-owning; see SetSprites
 	bool m_bPixelAccurate = false;
 	uint64_t m_FrameIntPeriodHint = 0;
+	mutable RasterTimeline m_RasterTimeline; // see EnableRasterTimeline
 	uint64_t m_FrameIntPhase = 0;
 	// Append a write to the recording timeline, rolling over to a fresh frame
 	// (and publishing the completed one) when the write crosses a frame origin.
@@ -1754,7 +1946,21 @@ struct MemoryBus final
 			if (m_BeamBoundaryHook && m_CyclePtr && *m_CyclePtr >= m_BeamArmCycle && S.m_bWritable &&
 				S.m_WrPtr[SlotOffset] != Value && IsWatchedPhysPage(int((S.m_WrPtr - &m_Ram[0]) / kSlotSize)))
 			{
-				FireBeamBoundary(*m_CyclePtr);
+				// Stamp the bus write, not the instruction's initial fetch.
+				// Match the instruction-level latency used by the classic ULA
+				// timeline; otherwise an identical LDI changes pixels 8 T early
+				// on the Next renderer.
+				FireBeamBoundary(*m_CyclePtr + kWriteLatencyT);
+			}
+		}
+		// Raster timeline (classic machines, pixel-accurate): a changed screen
+		// byte is recorded with its cycle so the frame encoders can paint the
+		// paper as the beam saw it. One predicted branch while it is off.
+		if constexpr (!bKFast)
+		{
+			if (m_RasterTimeline.m_bEnabled && m_CyclePtr && S.m_bWritable && S.m_WrPtr[SlotOffset] != Value)
+			{
+				NoteScreenWrite(*m_CyclePtr, &S.m_WrPtr[SlotOffset], SlotOffset, Value);
 			}
 		}
 		if (S.m_bWritable)

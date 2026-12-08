@@ -95,22 +95,6 @@ The launch script finds its folder whether or not PortMaster is installed,
 takes PortMaster's controller configuration when there is one, and writes
 everything to `ports/inspeccy/log.txt`.
 
-## Recalbox (Raspberry Pi 4 / CM4)
-
-Recalbox 9.x on a Pi 4 or CM4 is 64-bit ARM with glibc and SDL2, so the
-aarch64 binary built for muOS above runs there too. Recalbox launches every
-game through its configgen, which runs a fixed binary per emulator, so the
-emulator takes Frotz's place: `recalbox/hack-sfrotz` becomes `/usr/bin/sfrotz`
-in the persistent overlay and runs inspeccy-emul on the chosen `.nex`, and a
-ZX Spectrum Next system (`recalbox/zxnext-system.xml`, routed through the
-frotz emulator) is added to the share's `systemlist.xml`.
-`recalbox/hack-install.sh` does both, once, over SSH. Frotz stops working.
-
-`recalbox/make_port.sh <binary> <out.zip>` assembles a zip that mirrors
-`/recalbox/share`: `system/inspeccy-emul/` (the emulator, the replacement
-sfrotz, its installer and `play.sh` for launching from SSH) and an empty
-`roms/zxnext/` for the programs. No program is bundled.
-
 ## A browser (WebAssembly)
 
 `web/make_web.sh <out dir> [program.nex]` builds the page with Emscripten

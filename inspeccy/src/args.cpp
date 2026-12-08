@@ -79,6 +79,8 @@ int Usage()
 		  "  --inspect-out FILE           Compact stopped CPU/MMU/stack report\n"
 		  "  --irq-diagnostics FILE       Bounded interrupt attribution configuration\n"
 		  "  --irq-diagnostics-out FILE   IRQ report (default CONFIG.result.json)\n"
+		  "  --span-stats FILE            Cycle statistics between program locations\n"
+		  "  --span-stats-out FILE        Span report (default CONFIG.result.json)\n"
 		  "\n"
 		  "Machine and input:\n"
 		  "  --machine 48k|128k|+2a|+3|pentagon|next50|next60|ts2068|tc2068|tc2048|zxevo|zxuno\n"
@@ -95,7 +97,7 @@ int Usage()
 		  "  --dispatch auto|full          General dispatcher override for comparisons\n"
 		  "  --reset-trap on|off --lenient-undoc-ed --no-copper\n"
 		  "  --input FILE --input-tap-frames N --input-log on|off\n"
-		  "  --tap-type-frame N --trdos auto|on|off|sna\n"
+		  "  --tap-type-frame N --tap-mode trap|pulse --trdos auto|on|off|sna\n"
 		  "  --dot-arg TEXT --vfs DIR --vfs-drive C --vfs-readonly\n"
 		  "  --uart-pi loop|COMMAND        Next UART 1 (Pi) <-> loopback or a child process's stdin/stdout\n"
 		  "  --uart-esp loop|COMMAND       Next UART 0 (ESP) likewise\n"
@@ -188,6 +190,27 @@ bool ParseArgs(int Argc, char** Argv, Args& Out)
 				return false;
 			}
 			Out.m_bTapTypeFrameSet = true;
+		}
+		else if (A == "--tap-mode")
+		{
+			const char* P = Next();
+			if (!P)
+			{
+				return false;
+			}
+			if (strcmp(P, "trap") == 0)
+			{
+				Out.m_bTapPulse = false;
+			}
+			else if (strcmp(P, "pulse") == 0)
+			{
+				Out.m_bTapPulse = true;
+			}
+			else
+			{
+				fprintf(stderr, "--tap-mode expects trap or pulse\n");
+				return false;
+			}
 		}
 		else if (A == "--dck")
 		{
@@ -1127,6 +1150,12 @@ bool ParseArgs(int Argc, char** Argv, Args& Out)
 			if (!P || !*P) return false;
 			(A == "--inspect-out" ? Out.m_InspectOutPath : A == "--irq-diagnostics" ? Out.m_IrqDiagnosticsPath : Out.m_IrqDiagnosticsOutPath) = P;
 		}
+		else if (A == "--span-stats" || A == "--span-stats-out")
+		{
+			const char* P = Next();
+			if (!P || !*P) return false;
+			(A == "--span-stats" ? Out.m_SpanStatsPath : Out.m_SpanStatsOutPath) = P;
+		}
 		else if (A == "--resume")
 		{
 			const char* P = Next();
@@ -1326,6 +1355,13 @@ bool ParseArgs(int Argc, char** Argv, Args& Out)
 	if (Out.m_IrqDiagnosticsPath.empty() && !Out.m_IrqDiagnosticsOutPath.empty())
 	{
 		fprintf(stderr, "--irq-diagnostics-out requires --irq-diagnostics\n");
+		return false;
+	}
+	if (!Out.m_SpanStatsPath.empty() && Out.m_SpanStatsOutPath.empty())
+		Out.m_SpanStatsOutPath = Out.m_SpanStatsPath + ".result.json";
+	if (Out.m_SpanStatsPath.empty() && !Out.m_SpanStatsOutPath.empty())
+	{
+		fprintf(stderr, "--span-stats-out requires --span-stats\n");
 		return false;
 	}
 	std::string CheckedPath;

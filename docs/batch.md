@@ -29,8 +29,9 @@ inspeccy --resume ready.inspec.dump.json --batch experiment.json \
 ROM and machine requirements apply. Omit `--dump-out` and use `--no-dump`
 when only the compact report is needed. Without `--batch-out`, the report
 is written to `<batch filename>.result.json`. Existing final dump, screenshot,
-trace and other output flags retain their normal meaning; there are no
-automatic intermediate snapshots. Input scripts and VFS flags still apply.
+trace and other output flags retain their normal meaning. Use `capture` and
+`checkpoint` steps for intermediate artifacts, even with `--no-bmp` and
+`--no-dump`. Input scripts and VFS flags still apply.
 
 Batch runs use per-operation cycle budgets, so do not supply `--cycles`,
 `--seconds`, `--until-frame`, `--until-pc`, `--create-initial-dump` or deferred
@@ -79,6 +80,7 @@ may have an optional `name`, which labels its observation in the report.
 | `expect_device` | Same device selectors with expected `values` or `hex`; length is inferred and mismatches include bounded context. |
 | `set` | `registers`: object of register names and values. Changes only those registers. |
 | `write` | `page`, `offset`, `hex`: patch physical RAM directly. Pages are **8K**, not dump `bank_N` 16K banks. |
+| `fill` | `page`, `offset`, `length`, `value`: fill a physical RAM range with one byte. Also accepts `symbol` instead of `page`. |
 | `nextreg` | `index`, `value`: apply a Next register write through the normal device path, including MMU/turbo side effects. Next machines only. |
 | `run` | `cycles`: run from the current PC for this relative cycle budget. Optional `until_pc` stops before that PC executes; optional `until_page` requires its physical 8K page too. |
 | `call` | `pc`, `return_pc`, `cycles`: push the return address on the current guest stack, enter the routine, stop before the return PC executes. |
@@ -87,9 +89,17 @@ may have an optional `name`, which labels its observation in the report.
 | `expect_memory` | `page`, `offset`, `hex`: compare a physical RAM range exactly. |
 | `read` | `page`, `offset`, `length`: include these bytes as `hex` in the compact report. |
 | `read_regs` | No required extra fields; include the supported CPU registers in the report. |
+| `let` | Required `name`, `value`: save a scalar baseline for later checks and include its value in the report. |
+| `expect` | `left`, `right`, optional `compare`: compare scalars; see below. |
+| `capture` | `path`, optional `mode`: save a BMP at this step. Default mode is `completed`. |
+| `checkpoint` | `path`: save a dump at this step for a later `--resume` invocation. |
 
 Supported registers are AF/BC/DE/HL, AF'/BC'/DE'/HL', IX/IY, SP/PC, WZ, I/R,
-IFF1/IFF2, IM, HALTED and EI_PENDING. Values are range-checked. Unknown and
+IFF1/IFF2, IM, HALTED and EI_PENDING. Individual byte names A/F/B/C/D/E/H/L,
+their apostrophe-suffixed shadow names, and IXH/IXL/IYH/IYL also work in
+`set`, `expect_regs` and scalar operands. Within a `registers` object, writes
+are applied in JSON order; avoid overlapping pair/byte assignments unless
+intentional. `read_regs` reports pairs. Values are range-checked. Unknown and
 duplicate fields, unknown registers, bad hex, invalid pages and overflowing
 ranges are rejected. A memory operation must stay within one 8K page; split
 larger ranges explicitly. Plans are at most 4 MiB, with at most 100,000
@@ -98,6 +108,102 @@ validated before any operation runs.
 Step names are limited to 128 UTF-8 bytes. Expanded plans have a 32 MiB
 storage budget and requested observations a 16 MiB budget; exceeding either
 is an input error before execution.
+
+## Scalar assertions and baselines
+
+`expect` compares `left` and `right` with `eq` (default), `ne`, `lt`, `le`,
+`gt` or `ge`. Scalar operands are signed 64-bit JSON integers, `$hex` strings,
+or one of these objects:
+
+| Operand | Meaning |
+| --- | --- |
+| `{"register":"A"}` | Current CPU register. |
+| `{"symbol":"Limit"}` | A manifest-bound symbol's numeric value, not a memory read. |
+| `{"symbol":"Counter","type":"u16le"}` | Value in physical RAM at the symbol; optional byte `offset`. |
+| `{"page":4,"offset":4096,"type":"i32le"}` | Value in physical RAM at an explicit 8K page/offset. |
+| `{"saved":"before"}` | Value saved by an earlier `let`. |
+| `{"metric":"last_cycles"}` | Guest cycles used by the last completed `run` or `call`. |
+
+Memory types are `u8`, `u16le`, `u32le`, `i8`, `i16le`, `i32le`; signed
+types use two's complement. Other metrics are `cycles` (since batch start),
+`wall_nanos` (absolute emulated time), `interrupts` (accepted total) and
+`missed_interrupts` (missed frame interrupts total). Counters restored from a
+dump remain cumulative; save a baseline to check only the interval of interest.
+
+Any object operand accepts `mask` followed by signed integer `add`. The mask
+must fit a nonnegative signed 64-bit integer; addition must not overflow.
+Names must be defined before use, including inside expanded repeats. A repeated
+`let` overwrites its baseline, so each iteration can check its own delta:
+
+```json
+{"version":1,"steps":[
+  {"op":"repeat","count":10,"steps":[
+    {"op":"let","name":"before","value":{"symbol":"Counter","type":"u16le"}},
+    {"op":"call","symbol":"Increment","return_pc":"$8FFE","cycles":1000},
+    {"op":"expect","name":"one update","left":{"symbol":"Counter","type":"u16le"},"right":{"saved":"before","add":1}},
+    {"op":"expect","name":"routine budget","left":{"metric":"last_cycles"},"compare":"le","right":100}
+  ]}
+]}
+```
+
+This requires a valid fixture stack, entry mapping and return sentinel. The
+100-cycle threshold is illustrative. Failed comparisons report `comparison`,
+`actual` and `expected`, plus the usual bounded stopped state. These are
+integer checks: add a separate expectation for each bound of a range. They
+do not wrap automatically when a guest counter wraps.
+
+## Capture and checkpoint steps
+
+```json
+{"version":1,"steps":[
+  {"op":"repeat","count":3,"steps":[
+    {"op":"run","cycles":140000},
+    {"op":"capture","path":"frames/frame-{step}.bmp"},
+    {"op":"checkpoint","path":"states/state-{step}.json"}
+  ]}
+]}
+```
+
+Run this with `--pixel-accurate`. `capture` supports:
+
+- `completed`: the last fully drawn frame from this run's beam/history. It
+  requires `--pixel-accurate` (also implied by `--video-out`) and fails if no
+  frame has completed. It never substitutes a still. The completed-frame
+  path is unavailable on ZX Evolution and ZX-Uno.
+- `current`: a composite still from the stopped RAM/device state, without
+  replay or execution. Useful after an isolated routine call or RAM edit.
+- `layers`: the existing diagnostic single-layer renderer: LoRes when
+  enabled, otherwise Layer 2 when active, otherwise ULA. This is one BMP,
+  not a set of all layers or a sprite-only view.
+
+Captures do not advance guest execution. CPU-cycle intervals are not fixed
+wall-time intervals when the program changes turbo speed. Use `--video-out`
+and `--video-fps` for regular video cadence, or bounded `run.until_pc` steps
+for program-defined update boundaries.
+
+`checkpoint` uses the same C++ writer as the final dump, including build
+identity and relocated external references. To edit or branch a dump, load
+it with `--resume`, use native patches/assertions, then save a checkpoint or
+final dump. Do not decode RAM banks or rewrite SLD/manifest data in a client.
+Checkpoint files have the normal [resume limitations](operator-guide.md#json-dump-and-resume):
+UART peers/FIFOs and completed video-frame history are not restored. A resumed
+visual run must draw a new complete frame; use fresh-source replay when the
+original peripheral history matters. There is no in-batch restore operation.
+
+Relative artifact paths are relative to the **plan file**, not the working
+directory. Parent directories are created as needed. `{step}` expands to the
+zero-based expanded operation index, so the example captures frames 1, 4 and
+7 and checkpoints 2, 5 and 8. Other placeholders are errors. Plans can request
+at most 256 artifacts. All destinations are checked against each other and
+CLI inputs/outputs before any step executes; existing unrelated output files
+may be overwritten. Use a fresh output directory for independent experiments.
+An I/O failure stops the plan with exit 3 and bounded failure context.
+
+Artifact observations contain `artifact: {kind, path}` (an absolute path),
+plus `mode` for captures. `let` observations contain `value`. Check support
+with `--capabilities`: `batch_artifacts_version`, `batch_assertions_version`
+and `batch_symbol_slots_version` are all 1 for this interface. These are
+additions to batch version 1; older plans remain accepted.
 
 ## Execution details
 
@@ -115,7 +221,8 @@ Host-side patches, register changes and call setup consume no guest cycles.
 Call timing includes the routine and its RET, but not a synthetic CALL
 instruction. Those edits are debugger operations, not guest bus writes or
 instructions, and do not appear as such in traces. Physical `write` bypasses
-guest write watchpoints, contention and display-write hooks. Use an ordinary
+guest write watchpoints and contention. Display history is updated at the
+stopped boundary so a later capture retains earlier frames. Use an ordinary
 guest routine if those effects are what you are testing. Next register writes
 use the device path. A batch does not reset RAM, devices, elapsed time, input
 position or mappings between steps; use a fresh invocation for an independent
@@ -136,7 +243,7 @@ assembler. See [the test guide](../tests/README.md) and the
 
 ## Symbols, typed values and build identity
 
-For device selectors, `--inspect-out`, `--irq-diagnostics`, and the standalone
+For device selectors, `--inspect-out`, `--irq-diagnostics`, `--span-stats`, and the standalone
 `--capabilities` query, see [compact diagnostics](../docs/diagnostics.md).
 The new operations work with tracing disabled and require no full snapshot.
 
@@ -144,13 +251,19 @@ The C++ batch engine accepts `symbol` instead of `page` for memory operations,
 and `symbol` instead of `pc` for calls. Symbolic operations require a matching
 `--build-manifest FILE`, which also loads its SLD files. Symbolic calls check
 that the target physical page is mapped; they do not change paging for you.
-These calls currently require a Next machine. Numeric plans remain compatible.
+Numeric plans remain compatible.
 
 `read_value`, `write_value` and `expect_value` take `type: "u8"`, `"u16le"` or
 `"u32le"`. Writes/assertions also take `value`; reads return both `value` and
 `hex`. Numeric register values, typed values, physical page and NEXTREG value
 may instead be `{"symbol":"ConstantName"}`. A memory symbol must have an actual
-physical page; an EQU constant with no page is not guessed into RAM. Optional
+physical page; an EQU constant with no page is not guessed into RAM. For a
+verified unbanked RAM symbol, the root may supply `"symbol_slots":{"4":4}`:
+CPU slot 4 (`$8000..$9FFF`) is interpreted as physical page 4. Only missing
+SLD page information uses this fallback. It does not alter machine paging
+or override a banked symbol. Supply only mappings established from the
+project, never a guessed default. The C++ SLD reader converts 16K SLD banks
+to physical 8K pages and preserves aliases for all native queries. Optional
 `offset` is a nonnegative byte displacement and cannot cross the symbol's 8K page.
 
 ```json
@@ -167,5 +280,8 @@ Memory failures include up to 32 expected/actual bytes starting at the first
 mismatch. The original top-level `failed_step` remains the expanded zero-based
 index. Invalid plans execute no operations. Full dumps remain separate files.
 
-See [shared tools](../tools/README.md) for the manifest generator, snapshot
-helper, layout/query command and bank checker, including their coverage limits.
+See [shared tools](../tools/README.md) for the manifest generator, layout/query
+command and bank checker, including their coverage limits. The ROM-free
+`tests/python/test_batch_native.py` regression covers scalar checks, capture
+history, intermediate resume and artifact path protection; Python is its test
+driver, not part of the emulator interface.

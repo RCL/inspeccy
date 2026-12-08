@@ -2,7 +2,8 @@
 
 inspeccy is argv-only: one process per run, state in via a snapshot, state out
 via --trace-out / --dump-out / --status-out. This module wraps that contract
-and parses the three artifacts.
+and parses traces and status reports for opcode-table verification. Dump
+files can be retained as artifacts; their contents are handled by the native CLI.
 """
 
 from __future__ import annotations
@@ -198,92 +199,3 @@ class Inspeccy:
     def parse_status(path: Path) -> dict:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-
-    @staticmethod
-    def parse_dump(path: Path) -> "Dump":
-        with open(path, encoding="utf-8") as f:
-            j = json.load(f)
-        return Dump(j)
-
-
-def _hexval(s) -> int:
-    if isinstance(s, int):
-        return s
-    s = str(s).strip()
-    if s.startswith("$"):
-        return int(s[1:], 16)
-    return int(s, 0)
-
-
-class Dump:
-    """Parsed .inspec.dump.json: registers and RAM banks."""
-
-    def __init__(self, j: dict):
-        self.raw = j
-        cpu = j.get("cpu", {})
-        self.regs: dict[str, int] = {}
-        for k in ("AF", "BC", "DE", "HL", "AFp", "BCp", "DEp", "HLp", "IX", "IY", "SP", "PC", "MemPtr"):
-            if k in cpu:
-                self.regs[k] = _hexval(cpu[k])
-        for k in ("I", "R", "IFF1", "IFF2", "IM"):
-            if k in cpu:
-                self.regs[k] = int(cpu[k])
-        self.halted = bool(cpu.get("halted", False))
-        self.cycles_total = int(j.get("stats", {}).get("cycles_total", 0))
-        self.halt_cycles = int(j.get("stats", {}).get("halt_cycles_total", 0))
-        self.port_7ffd = _hexval(j.get("memory", {}).get("port_7ffd", 0))
-        self._banks: dict[int, bytes] = {}
-        for k, v in j.get("ram", {}).items():
-            if not k.startswith("bank_"):
-                continue
-            self._banks[int(k[5:])] = _decode_bank(v)
-
-    def bank(self, n: int) -> bytes:
-        b = self._banks.get(n)
-        if b is None:
-            return bytes(16384)
-        return b
-
-    def mem(self, addr: int, n: int = 1, bank_c000: int | None = None) -> bytes:
-        """Read n bytes at a CPU address using 128K-style paging (bank 5 at
-        $4000, 2 at $8000, port_7ffd&7 at $C000). ROM ($0000-$3FFF) is not in
-        the dump and reads as zeros."""
-        out = bytearray()
-        a = addr
-        while len(out) < n:
-            slot = a >> 14
-            if slot == 0:
-                out.append(0)
-                a += 1
-                continue
-            bnk = {1: 5, 2: 2, 3: (self.port_7ffd & 7) if bank_c000 is None else bank_c000}[slot]
-            off = a & 0x3FFF
-            take = min(n - len(out), 0x4000 - off)
-            out += self.bank(bnk)[off:off + take]
-            a += take
-        return bytes(out)
-
-    # 8-bit views
-    def reg8(self, name: str) -> int:
-        pair = {"A": ("AF", 8), "F": ("AF", 0), "B": ("BC", 8), "C": ("BC", 0), "D": ("DE", 8),
-                "E": ("DE", 0), "H": ("HL", 8), "L": ("HL", 0), "IXH": ("IX", 8), "IXL": ("IX", 0),
-                "IYH": ("IY", 8), "IYL": ("IY", 0)}
-        p, sh = pair[name.upper()]
-        return (self.regs[p] >> sh) & 0xFF
-
-
-_LINE_RE = re.compile(r"^\s*\d+:([0-9A-Fa-f]+)\s+(.*)$")
-
-
-def _decode_bank(v) -> bytes:
-    if isinstance(v, str) and v.endswith(":zeros"):
-        return bytes(16384)
-    buf = bytearray(16384)
-    for line in str(v).split("\n"):
-        m = _LINE_RE.match(line)
-        if not m:
-            continue
-        off = int(m.group(1), 16)
-        data = bytes.fromhex(m.group(2).replace(" ", ""))
-        buf[off:off + len(data)] = data
-    return bytes(buf)

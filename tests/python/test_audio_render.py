@@ -14,6 +14,9 @@ on a 48K machine) and checks the rendered WAV:
   4. DETERMINISM: the tone render, run twice, is byte-identical (SHA1).
   5. BEEPER: a 48K program toggling $FE bit 4 in a timed loop renders a
              square tone at the loop's frequency (~883 Hz) within 1%.
+  6. TRIANGLE: envelope shape 10 repeats at 32 steps a period, within 1%.
+  7. NEXT AYS: on --machine next50 without --ts, a tone on each of the three
+             chips ($FF/$FE/$FD after NR_08 bit 1) is present in the render.
 Exit 0 = pass, 1 = fail, 77 = prerequisite (ROM) missing.
 """
 
@@ -239,6 +242,63 @@ def main() -> None:
         ok = False
     if rms(bmeas) < 500:
         print(f"FAIL: beeper too quiet (rms={rms(bmeas):.0f})")
+        ok = False
+
+    # ---- 6. triangle envelope: shape 10, both sources off so the channel is the
+    #      envelope level. The chip holds each end for a step: 32 steps of 16 * EP
+    #      clocks a period -> 1750000 / (512 * 10) = 341.8 Hz (30 steps: 364.6)
+    tri = (ay_write_code(7, 0x3F)
+           + ay_write_code(11, 10) + ay_write_code(12, 0)
+           + ay_write_code(8, 0x10)
+           + ay_write_code(13, 0x0A)
+           + SPIN)
+    sna_t = tmp / "audio_tri.sna"
+    sna_t.write_bytes(build_sna(tri))
+    wav_t = tmp / "audio_tri.wav"
+    run(binp, sna_t, wav_t, 1.0)
+    ts, trate = load_wav(wav_t)
+    tfreq = mean_crossings(ts[trate // 10:], trate)
+    texpected = 1750000.0 / (512 * 10)
+    print(f"triangle: measured {tfreq:.2f} Hz, expected {texpected:.2f} Hz")
+    if abs(tfreq - texpected) > texpected * 0.01:
+        print("FAIL: triangle envelope period is not 32 steps")
+        ok = False
+
+    # ---- 7. the Next's three AYs, no --ts: NR_08 bit 1 on, then a tone on
+    #      channel A of each chip ($FF, $FE, $FD select), three periods. All
+    #      three must sound; with one chip modelled only the last would.
+    periods = (252, 180, 120)
+    three = bytes([0xED, 0x91, 0x08, 0x02])          # nextreg $08, %00000010
+    for sel, period in zip((0xFF, 0xFE, 0xFD), periods):
+        three += bytes([0x01, 0xFD, 0xFF, 0x3E, sel, 0xED, 0x79])   # chip select
+        three += (ay_write_code(7, 0x3E) + ay_write_code(0, period & 0xFF)
+                  + ay_write_code(1, period >> 8) + ay_write_code(8, 15))
+    three += SPIN
+    sna_3 = tmp / "audio_three.sna"
+    sna_3.write_bytes(build_sna(three))
+    wav_3 = tmp / "audio_three.wav"
+    r = subprocess.run(
+        [str(binp), "--sna", str(sna_3), "--machine", "next50", "--rom48", str(ROM48),
+         "--seconds", "1.0", "--audio-out", str(wav_3), "--audio-stereo", "mono",
+         "--no-dump", "--no-bmp", "--no-status", "--out", str(tmp / "audio3.out.sna")],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"FAIL: inspeccy exit {r.returncode}\n{r.stderr[-400:]}")
+        sys.exit(1)
+    s3, rate3 = load_wav(wav_3)
+    s3 = s3[rate3 // 10:]
+    mean3 = sum(s3) / len(s3)
+
+    def tone_level(freq: float) -> float:
+        """|DFT| at freq, normalised to the signal's RMS."""
+        import cmath
+        acc = sum((v - mean3) * cmath.exp(-2j * cmath.pi * freq * i / rate3) for i, v in enumerate(s3))
+        return abs(acc) / len(s3) / max(rms(s3), 1.0)
+
+    levels3 = [tone_level(1773400.0 / (16 * p)) for p in periods]
+    print("three AYs: tone levels " + " ".join(f"{x:.2f}" for x in levels3))
+    if min(levels3) < 0.2:
+        print("FAIL: a Next AY's tone is missing from the render")
         ok = False
 
     sys.exit(0 if ok else 1)

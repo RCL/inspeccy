@@ -78,6 +78,10 @@ def cases():
         # the contended 48K: contention and the floating bus across the split
         out["tape_48k"] = (["--tap", str(tape), "--machine", "48k",
                             "--rom48", str(rom48)], 400 * 69888 + 5, 900 * 69888 + 31, True)
+        # pulse mode, split in the middle of the header's pilot tone: the motor
+        # and the wall clock it runs on must cross the dump
+        out["tape_48k_pulse"] = (["--tap", str(tape), "--machine", "48k", "--tap-mode", "pulse",
+                                  "--rom48", str(rom48)], 250 * 69888 + 5, 1000 * 69888 + 31, True)
     rom128, trdos = test_rom("128.rom"), test_rom("trdos504t.rom")
     if rom128.is_file():
         out["tape_128k"] = (["--tap", str(tape), "--machine", "128k",

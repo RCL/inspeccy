@@ -1,4 +1,4 @@
-"""Copper-split tilemap scroll in --video-out recordings (2026-10-05).
+"""Copper-split tilemap scroll in --video-out recordings.
 
 A mode-3 copper list writes the tilemap X offset (NR $2F/$30) for display lines
 0..191 and resets it to 0 at line 192; the CPU HALTs every frame, then steps

@@ -1,5 +1,6 @@
 #include "batch.h"
 #include "irq_report.h"
+#include "span_report.h"
 #include "io.h"
 #include "json_parser.h"
 #include "memory.h"
@@ -8,16 +9,28 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <filesystem>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <vector>
 
 namespace
 {
+struct Scalar
+{
+	std::string Kind = "literal", Name, Type;
+	int64_t Literal = 0, Add = 0;
+	uint64_t Mask = UINT64_MAX;
+	uint32_t Page = 0, Offset = 0, Length = 0;
+};
 struct Step
 {
 	std::string Op, Name, Path, Symbol, Type;
+	std::string File, Mode = "completed", Compare = "eq";
+	Scalar Left, Right;
 	int EntryPage = -1;
 	std::vector<std::pair<std::string, uint32_t>> Registers;
 	std::vector<uint8_t> Bytes;
@@ -97,6 +110,7 @@ struct Resolver
 {
 	const SldSymbolMap& Map;
 	bool Bound;
+	std::map<unsigned, unsigned> Slots;
 	SldSymbolMap::Symbol Get(const std::string& Name) const
 	{
 		if (!Bound)
@@ -109,6 +123,24 @@ struct Resolver
 		if (!Map.Resolve(Name, S, Error))
 		{
 			throw std::runtime_error(Error);
+		}
+		return S;
+	}
+	SldSymbolMap::Symbol Memory(const std::string& Name) const
+	{
+		auto S = Get(Name);
+		if (S.Value > 65535)
+		{
+			throw std::runtime_error("symbol is not a CPU address: " + Name);
+		}
+		if (S.Page < 0)
+		{
+			const auto I = Slots.find(S.Value / 8192);
+			if (I == Slots.end())
+			{
+				throw std::runtime_error("unbanked symbol needs symbol_slots: " + Name);
+			}
+			S.Page = int(I->second);
 		}
 		return S;
 	}
@@ -142,6 +174,32 @@ uint32_t Num(const JsonValue& V, const char* Key, uint32_t Max, const Resolver* 
 }
 uint32_t Register(Z80State& C, const std::string& Name, bool Write = false, uint32_t Value = 0)
 {
+	struct ByteRegister
+	{
+		const char* Name;
+		uint16_t* Pair;
+		unsigned Shift;
+	};
+	const ByteRegister Bytes[] = {{"A", &C.AF, 8}, {"F", &C.AF, 0}, {"B", &C.BC, 8}, {"C", &C.BC, 0}, {"D", &C.DE, 8},
+		{"E", &C.DE, 0}, {"H", &C.HL, 8}, {"L", &C.HL, 0}, {"A'", &C.AFp, 8}, {"F'", &C.AFp, 0}, {"B'", &C.BCp, 8},
+		{"C'", &C.BCp, 0}, {"D'", &C.DEp, 8}, {"E'", &C.DEp, 0}, {"H'", &C.HLp, 8}, {"L'", &C.HLp, 0},
+		{"IXH", &C.IX, 8}, {"IXL", &C.IX, 0}, {"IYH", &C.IY, 8}, {"IYL", &C.IY, 0}};
+	for (const auto& B : Bytes)
+	{
+		if (Name != B.Name)
+		{
+			continue;
+		}
+		if (Value > 255)
+		{
+			throw std::runtime_error("register value out of range");
+		}
+		if (Write)
+		{
+			*B.Pair = uint16_t((*B.Pair & ~(255u << B.Shift)) | (Value << B.Shift));
+		}
+		return (*B.Pair >> B.Shift) & 255u;
+	}
 #define REG16(N, M)                                                                                                    \
 	if (Name == N)                                                                                                     \
 	{                                                                                                                  \
@@ -182,6 +240,180 @@ uint32_t Register(Z80State& C, const std::string& Name, bool Write = false, uint
 		return B;
 	}
 	throw std::runtime_error("unknown register: " + Name);
+}
+uint32_t ScalarLength(const std::string& Type)
+{
+	if (Type == "u8" || Type == "i8")
+	{
+		return 1;
+	}
+	if (Type == "u16le" || Type == "i16le")
+	{
+		return 2;
+	}
+	if (Type == "u32le" || Type == "i32le")
+	{
+		return 4;
+	}
+	throw std::runtime_error("scalar type must be u8/u16le/u32le or i8/i16le/i32le");
+}
+Scalar ParseScalar(const JsonValue& V, const IoContext& Io, const Resolver& Symbols)
+{
+	Scalar S;
+	if (!V.IsObject())
+	{
+		if (!V.TryAsInt(S.Literal))
+		{
+			S.Literal = int64_t(Number(V, INT64_MAX));
+		}
+		return S;
+	}
+	Fields(V, {"register", "metric", "saved", "symbol", "page", "offset", "type", "mask", "add"});
+	const bool Memory = V.Find("type") != nullptr;
+	const unsigned Selectors = unsigned(V.Find("register") != nullptr) + unsigned(V.Find("metric") != nullptr) +
+							   unsigned(V.Find("saved") != nullptr) + unsigned(Memory) +
+							   unsigned(!Memory && V.Find("symbol"));
+	if (Selectors != 1)
+	{
+		throw std::runtime_error("scalar needs exactly one source");
+	}
+	if (Memory)
+	{
+		S.Kind = "memory";
+		S.Type = String(V, "type");
+		S.Length = ScalarLength(S.Type);
+		if (V.Find("symbol"))
+		{
+			if (V.Find("page"))
+			{
+				throw std::runtime_error("use symbol or page, not both");
+			}
+			const auto Location = Symbols.Memory(String(V, "symbol"));
+			S.Page = uint32_t(Location.Page);
+			S.Offset = Location.Value % 8192;
+		}
+		else
+		{
+			S.Page = Num(V, "page", uint32_t(Io.m_Mem.GetEffectiveRamPages() - 1), &Symbols);
+		}
+		S.Offset += V.Find("offset") ? Num(V, "offset", 8191) : 0;
+		if (S.Page >= unsigned(Io.m_Mem.GetEffectiveRamPages()) || S.Offset > 8192 - S.Length)
+		{
+			throw std::runtime_error("scalar memory range crosses an 8K page or RAM limit");
+		}
+	}
+	else
+	{
+		if (V.Find("page") || V.Find("offset"))
+		{
+			throw std::runtime_error("page/offset require a memory scalar type");
+		}
+		if (V.Find("symbol"))
+		{
+			S.Literal = Symbols.Get(String(V, "symbol")).Value;
+		}
+		else
+		{
+			S.Kind = V.Find("register") ? "register" : V.Find("metric") ? "metric" : "saved";
+			S.Name = String(V, S.Kind.c_str());
+			if (S.Name.empty() || S.Name.size() > 128)
+			{
+				throw std::runtime_error("scalar name must be 1..128 bytes");
+			}
+			if (S.Kind == "register")
+			{
+				Z80State Dummy;
+				Register(Dummy, S.Name);
+			}
+			if (S.Kind == "metric" && S.Name != "cycles" && S.Name != "last_cycles" && S.Name != "wall_nanos" &&
+				S.Name != "interrupts" && S.Name != "missed_interrupts")
+			{
+				throw std::runtime_error("unknown metric: " + S.Name);
+			}
+		}
+	}
+	if (V.Find("mask"))
+	{
+		S.Mask = Number(Required(V, "mask"), INT64_MAX);
+	}
+	if (const auto* Add = V.Find("add"); Add && !Add->TryAsInt(S.Add))
+	{
+		throw std::runtime_error("scalar add must be a signed integer");
+	}
+	return S;
+}
+int64_t ScalarValue(const Scalar& S, Z80State& Cpu, const IoContext& Io, uint64_t Start, uint64_t LastCycles,
+	const std::map<std::string, int64_t>& Saved)
+{
+	int64_t V = S.Literal;
+	if (S.Kind == "register")
+	{
+		V = Register(Cpu, S.Name);
+	}
+	else if (S.Kind == "saved")
+	{
+		V = Saved.at(S.Name);
+	}
+	else if (S.Kind == "metric")
+	{
+		const uint64_t N = S.Name == "cycles"		 ? Cpu.m_Cycles - Start
+						   : S.Name == "last_cycles" ? LastCycles
+						   : S.Name == "wall_nanos"	 ? Io.WallNanosNow(Cpu.m_Cycles)
+						   : S.Name == "interrupts"	 ? Cpu.m_InterruptsAccepted
+													 : Cpu.m_MissedInterrupts;
+		if (N > INT64_MAX)
+		{
+			throw std::runtime_error("metric exceeds signed 64-bit range");
+		}
+		V = int64_t(N);
+	}
+	else if (S.Kind == "memory")
+	{
+		const uint8_t* P = Io.m_Mem.Ram16KBank(int(S.Page / 2)) + (S.Page % 2) * 8192 + S.Offset;
+		uint64_t Raw = 0;
+		for (uint32_t I = 0; I < S.Length; ++I)
+		{
+			Raw |= uint64_t(P[I]) << (I * 8);
+		}
+		V = int64_t(Raw);
+		if (S.Type[0] == 'i' && (Raw & (uint64_t(1) << (S.Length * 8 - 1))))
+		{
+			V -= int64_t(1) << (S.Length * 8);
+		}
+	}
+	if (S.Mask != UINT64_MAX)
+	{
+		V = int64_t(uint64_t(V) & S.Mask);
+	}
+	if ((S.Add > 0 && V > INT64_MAX - S.Add) || (S.Add < 0 && V < INT64_MIN - S.Add))
+	{
+		throw std::runtime_error("scalar addition overflows signed 64-bit range");
+	}
+	return V + S.Add;
+}
+bool CompareValues(int64_t Left, int64_t Right, const std::string& Compare)
+{
+	if (Compare == "eq")
+	{
+		return Left == Right;
+	}
+	if (Compare == "ne")
+	{
+		return Left != Right;
+	}
+	if (Compare == "lt")
+	{
+		return Left < Right;
+	}
+	if (Compare == "le")
+	{
+		return Left <= Right;
+	}
+	if (Compare == "gt")
+	{
+		return Left > Right;
+	}
+	return Left >= Right; // parser accepts ge as the remaining comparison
 }
 std::vector<uint8_t> Hex(const std::string& S)
 {
@@ -229,7 +461,8 @@ void ParseSteps(
 	auto Size = [](const Step& S)
 	{
 		return sizeof(Step) + S.Name.size() + S.Path.size() + S.Symbol.size() + S.Type.size() + S.Bytes.size() +
-			   S.Registers.size() * 64 + S.Device.Expected.size() * 2;
+			   S.File.size() + S.Left.Name.size() + S.Right.Name.size() + S.Registers.size() * 64 +
+			   S.Device.Expected.size() * 2;
 	};
 	size_t SourceIndex = 0;
 	for (const auto& V : List.m_A)
@@ -298,12 +531,16 @@ void ParseSteps(
 				S.Registers.push_back({K.first, N});
 			}
 		}
-		else if (S.Op == "write" || S.Op == "expect_memory" || S.Op == "read" || S.Op == "write_value" ||
-				 S.Op == "expect_value" || S.Op == "read_value")
+		else if (S.Op == "write" || S.Op == "fill" || S.Op == "expect_memory" || S.Op == "read" ||
+				 S.Op == "write_value" || S.Op == "expect_value" || S.Op == "read_value")
 		{
 			const bool Typed = S.Op.find("_value") != std::string::npos;
 			const bool Read = S.Op == "read" || S.Op == "read_value";
-			if (Typed && Read)
+			if (S.Op == "fill")
+			{
+				Fields(V, {"op", "name", "symbol", "page", "offset", "length", "value"});
+			}
+			else if (Typed && Read)
 			{
 				Fields(V, {"op", "name", "symbol", "page", "offset", "type"});
 			}
@@ -326,7 +563,7 @@ void ParseSteps(
 					throw std::runtime_error("use symbol or page, not both");
 				}
 				S.Symbol = String(V, "symbol");
-				const auto Sym = Symbols.Get(S.Symbol);
+				const auto Sym = Symbols.Memory(S.Symbol);
 				if (Sym.Page < 0)
 				{
 					throw std::runtime_error("memory symbol has no physical page: " + S.Symbol);
@@ -343,7 +580,12 @@ void ParseSteps(
 			{
 				throw std::runtime_error("symbol outside physical RAM page");
 			}
-			if (Typed)
+			if (S.Op == "fill")
+			{
+				S.Length = Num(V, "length", 8192);
+				S.Value = Num(V, "value", 255, &Symbols);
+			}
+			else if (Typed)
 			{
 				S.Type = String(V, "type");
 				S.Length = S.Type == "u8" ? 1 : S.Type == "u16le" ? 2 : S.Type == "u32le" ? 4 : 0;
@@ -409,7 +651,7 @@ void ParseSteps(
 						throw std::runtime_error("use symbol or pc, not both");
 					}
 					S.Symbol = String(V, "symbol");
-					const auto Sym = Symbols.Get(S.Symbol);
+					const auto Sym = Symbols.Memory(S.Symbol);
 					if (Sym.Page < 0 || Sym.Value > 65535)
 					{
 						throw std::runtime_error("call symbol must have a physical address");
@@ -440,6 +682,57 @@ void ParseSteps(
 					throw std::runtime_error("until_page requires until_pc and a Next machine");
 				}
 				S.UntilPage = int(Num(V, "until_page", uint32_t(Mem.GetEffectiveRamPages() - 1)));
+			}
+		}
+		else if (S.Op == "capture" || S.Op == "checkpoint")
+		{
+			if (S.Op == "capture")
+			{
+				Fields(V, {"op", "name", "path", "mode"});
+			}
+			else
+			{
+				Fields(V, {"op", "name", "path"});
+			}
+			S.File = String(V, "path");
+			if (S.File.empty() || S.File.size() > 4096 || S.File.find('\0') != std::string::npos)
+			{
+				throw std::runtime_error("artifact path must be 1..4096 bytes without nulls");
+			}
+			if (V.Find("mode"))
+			{
+				S.Mode = String(V, "mode");
+			}
+			if (S.Mode != "completed" && S.Mode != "current" && S.Mode != "layers")
+			{
+				throw std::runtime_error("capture mode must be completed, current or layers");
+			}
+		}
+		else if (S.Op == "let" || S.Op == "expect")
+		{
+			if (S.Op == "let")
+			{
+				Fields(V, {"op", "name", "value"});
+				if (S.Name.empty())
+				{
+					throw std::runtime_error("let requires a name");
+				}
+				S.Left = ParseScalar(Required(V, "value"), Io, Symbols);
+			}
+			else
+			{
+				Fields(V, {"op", "name", "left", "compare", "right"});
+				S.Left = ParseScalar(Required(V, "left"), Io, Symbols);
+				S.Right = ParseScalar(Required(V, "right"), Io, Symbols);
+				if (V.Find("compare"))
+				{
+					S.Compare = String(V, "compare");
+				}
+				if (S.Compare != "eq" && S.Compare != "ne" && S.Compare != "lt" && S.Compare != "le" &&
+					S.Compare != "gt" && S.Compare != "ge")
+				{
+					throw std::runtime_error("comparison must be eq/ne/lt/le/gt/ge");
+				}
 			}
 		}
 		else if (S.Op == "read_regs")
@@ -493,7 +786,7 @@ std::string BytesJson(const uint8_t* B, uint32_t N)
 
 int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& Cpu, IoContext& Io, uint64_t& Budget,
 	TraceWriter* Trace, RunSummary& Summary, const SldSymbolMap& Symbols, bool BoundSymbols,
-	const InspectionIdentity& Identity)
+	const InspectionIdentity& Identity, const BatchArtifacts& Artifacts)
 {
 	const uint64_t Start = Cpu.m_Cycles;
 	std::vector<Step> Steps;
@@ -521,19 +814,107 @@ int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& C
 		{
 			throw std::runtime_error(ParseError);
 		}
-		Fields(Root, {"version", "steps"});
+		Fields(Root, {"version", "steps", "symbol_slots"});
 		if (Num(Root, "version", 1) != 1)
 		{
 			throw std::runtime_error("batch version must be 1");
 		}
-		ParseSteps(Required(Root, "steps"), Steps, Io, Resolver{Symbols, BoundSymbols});
+		Resolver Resolve{Symbols, BoundSymbols, {}};
+		if (const auto* Slots = Root.Find("symbol_slots"))
+		{
+			if (!Slots->IsObject())
+			{
+				throw std::runtime_error("symbol_slots must map CPU slots 0..7 to physical 8K pages");
+			}
+			for (const auto& Entry : Slots->m_O)
+			{
+				if (Entry.first.size() != 1 || Entry.first[0] < '0' || Entry.first[0] > '7' ||
+					!Resolve.Slots
+						.emplace(unsigned(Entry.first[0] - '0'),
+							unsigned(Number(Entry.second, Io.m_Mem.GetEffectiveRamPages() - 1)))
+						.second)
+				{
+					throw std::runtime_error("invalid or duplicate symbol_slots entry");
+				}
+			}
+		}
+		ParseSteps(Required(Root, "steps"), Steps, Io, Resolve);
 		if (Steps.empty())
 		{
 			throw std::runtime_error("batch is empty");
 		}
-		uint64_t OutputBytes = 1024 * 1024; // leave room for bounded failure context
-		for (const auto& S : Steps)
+		OutputPaths Paths = Artifacts.Paths;
+		if (Paths.m_Files.empty())
 		{
+			Paths.AddInput(Path);
+			Paths.AddOutput(ReportPath);
+		}
+		std::set<std::string> SavedNames;
+		bool HaveRun = false;
+		unsigned ArtifactCount = 0;
+		uint64_t OutputBytes = 1024 * 1024; // leave room for bounded failure context
+		for (auto& S : Steps)
+		{
+			if (S.Op == "let" || S.Op == "expect")
+			{
+				for (const Scalar* Value : {&S.Left, &S.Right})
+				{
+					if (Value->Kind == "saved" && !SavedNames.count(Value->Name))
+					{
+						throw std::runtime_error("saved scalar has no preceding let: " + Value->Name);
+					}
+					if (Value->Kind == "metric" && Value->Name == "last_cycles" && !HaveRun)
+					{
+						throw std::runtime_error("last_cycles requires a preceding run or call");
+					}
+				}
+				if (S.Op == "let")
+				{
+					SavedNames.insert(S.Name);
+				}
+			}
+			if (S.Op == "run" || S.Op == "call")
+			{
+				HaveRun = true;
+			}
+			if (S.Op == "capture" || S.Op == "checkpoint")
+			{
+				if (++ArtifactCount > 256)
+				{
+					throw std::runtime_error("batch exceeds 256 artifacts");
+				}
+				if (S.Op == "capture" && !Artifacts.Capture)
+				{
+					throw std::runtime_error("capture writer unavailable");
+				}
+				if (S.Op == "capture" && S.Mode == "completed" && !Io.m_Mem.IsPixelAccurate())
+				{
+					throw std::runtime_error(
+						"completed capture requires --pixel-accurate; use mode current for a still");
+				}
+				if (S.Op == "checkpoint" && !Artifacts.Checkpoint)
+				{
+					throw std::runtime_error("checkpoint writer unavailable");
+				}
+				const std::string Index = std::to_string(&S - Steps.data());
+				for (size_t At; (At = S.File.find("{step}")) != std::string::npos;)
+				{
+					S.File.replace(At, 6, Index);
+				}
+				if (S.File.find_first_of("{}") != std::string::npos)
+				{
+					throw std::runtime_error("artifact path only supports {step}");
+				}
+				S.File = std::filesystem::absolute(std::filesystem::path(Path).parent_path() / S.File)
+							 .lexically_normal()
+							 .string();
+				Paths.AddOutput(S.File);
+				OutputBytes += 6 * S.File.size() + 512;
+			}
+			if (S.Op == "let")
+			{
+				OutputBytes += 1024;
+			}
 			OutputBytes += (S.Op == "read" || S.Op == "read_value") ? 2 * S.Length + 256
 						   : S.Op == "read_regs"					? 768
 						   : S.Op == "read_state"
@@ -544,6 +925,11 @@ int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& C
 			{
 				throw std::runtime_error("requested observations exceed 16 MiB");
 			}
+		}
+		std::string PathError;
+		if (!Paths.Validate(PathError))
+		{
+			throw std::runtime_error(PathError);
 		}
 	}
 	catch (const std::exception& E)
@@ -557,6 +943,8 @@ int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& C
 	if (!Exit)
 	{
 		Io.m_bBudgetInCycles = true;
+		std::map<std::string, int64_t> Saved;
+		uint64_t LastCycles = 0;
 		try
 		{
 			for (const Step& S : Steps)
@@ -582,11 +970,34 @@ int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& C
 				{
 					Io.m_Mem.WriteNextReg(uint8_t(S.Index), uint8_t(S.Value), Cpu.PC, Cpu.m_Cycles);
 				}
-				else if (S.Op == "write" || S.Op == "expect_memory" || S.Op == "read" || S.Op == "write_value" ||
-						 S.Op == "expect_value" || S.Op == "read_value")
+				else if (S.Op == "write" || S.Op == "fill" || S.Op == "expect_memory" || S.Op == "read" ||
+						 S.Op == "write_value" || S.Op == "expect_value" || S.Op == "read_value")
 				{
 					uint8_t* P = Io.m_Mem.Ram16KBank(int(S.Page / 2)) + (S.Page % 2) * 8192 + S.Offset;
-					if (S.Op == "write" || S.Op == "write_value")
+					if (S.Op == "fill" || S.Op == "write" || S.Op == "write_value")
+					{
+						// Preserve completed frames when host edits alter display RAM.
+						// These remain debugger patches: no guest cycles or watchpoints.
+						Io.m_Mem.FireBeamBoundary(Cpu.m_Cycles);
+						if (Io.m_Mem.IsRasterTimelineEnabled() && (S.Page / 2 == 5 || S.Page / 2 == 7))
+						{
+							for (uint32_t I = 0; I < S.Length; ++I)
+							{
+								const uint8_t Value = S.Op == "fill" ? uint8_t(S.Value) : S.Bytes[I];
+								if (P[I] != Value)
+								{
+									Io.m_Mem.NoteScreenEvent(Cpu.m_Cycles, MemoryBus::kScreenEventWrite,
+										uint8_t(S.Page / 2), uint16_t((S.Page % 2) * 8192 + S.Offset + I), P[I], Value,
+										0);
+								}
+							}
+						}
+					}
+					if (S.Op == "fill")
+					{
+						std::fill_n(P, S.Length, uint8_t(S.Value));
+					}
+					else if (S.Op == "write" || S.Op == "write_value")
 					{
 						std::copy(S.Bytes.begin(), S.Bytes.end(), P);
 					}
@@ -617,6 +1028,41 @@ int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& C
 						throw std::runtime_error("memory mismatch at page " + std::to_string(S.Page) + " offset " +
 												 std::to_string(S.Offset));
 					}
+				}
+				else if (S.Op == "let" || S.Op == "expect")
+				{
+					const int64_t Left = ScalarValue(S.Left, Cpu, Io, Start, LastCycles, Saved);
+					if (S.Op == "let")
+					{
+						Saved[S.Name] = Left;
+						Observation = "\"value\":" + std::to_string(Left);
+					}
+					else
+					{
+						const int64_t Right = ScalarValue(S.Right, Cpu, Io, Start, LastCycles, Saved);
+						if (!CompareValues(Left, Right, S.Compare))
+						{
+							FailureDetails = ",\"comparison\":" + Quote(S.Compare) +
+											 ",\"actual\":" + std::to_string(Left) +
+											 ",\"expected\":" + std::to_string(Right);
+							throw std::runtime_error(
+								"expected " + std::to_string(Left) + " " + S.Compare + " " + std::to_string(Right));
+						}
+					}
+				}
+				else if (S.Op == "capture" || S.Op == "checkpoint")
+				{
+					std::error_code Ec;
+					std::filesystem::create_directories(std::filesystem::path(S.File).parent_path(), Ec);
+					std::string Why = Ec.message();
+					if (Ec || !(S.Op == "capture" ? Artifacts.Capture(S.File, S.Mode, Why)
+												  : Artifacts.Checkpoint(S.File, Why)))
+					{
+						Exit = 3;
+						throw std::runtime_error(S.Op + ": " + Why);
+					}
+					Observation = "\"artifact\":{\"kind\":" + Quote(S.Op) + ",\"path\":" + Quote(S.File) +
+								  (S.Op == "capture" ? ",\"mode\":" + Quote(S.Mode) : "") + '}';
 				}
 				else if (S.Op == "read_regs")
 				{
@@ -661,8 +1107,8 @@ int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& C
 						{
 							throw std::runtime_error("call needs a non-wrapping stack and a non-halted CPU");
 						}
-						if (S.EntryPage >= 0 &&
-							(!Io.m_Mem.IsNext() || Io.m_Mem.GetNextReg(uint8_t(0x50 + (S.Pc >> 13))) != S.EntryPage))
+						const auto Entry = Io.m_Mem.Page8KAt(uint16_t(S.Pc));
+						if (S.EntryPage >= 0 && (Entry.m_bIsRom || Entry.m_Index != S.EntryPage))
 						{
 							throw std::runtime_error("call target page is not mapped: " + S.Symbol);
 						}
@@ -681,7 +1127,9 @@ int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& C
 					Io.m_UntilPc = uint16_t(S.ReturnPc);
 					Io.m_UntilPcPage = S.UntilPage;
 					Budget = Cpu.m_Cycles + S.Cycles;
+					const uint64_t Before = Cpu.m_Cycles;
 					RunSummary Part = RunUntil(Cpu, Io, Budget, Trace);
+					LastCycles = Cpu.m_Cycles - Before;
 					Summary = Part;
 					const RunResult Expected =
 						S.Until ? RunResult::kRunResultReachedPc : RunResult::kRunResultBudgetReached;
@@ -705,7 +1153,10 @@ int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& C
 		}
 		catch (const std::exception& E)
 		{
-			Exit = 9;
+			if (!Exit)
+			{
+				Exit = 9;
+			}
 			Error = E.what();
 		}
 	}
@@ -723,10 +1174,14 @@ int RunBatch(const std::string& Path, const std::string& ReportPath, Z80State& C
 	{
 		Report += ",\"irq_diagnostics\":" + IrqSummaryJson(*Io.m_IrqDiagnostics);
 	}
+	if (Io.m_SpanStats)
+	{
+		Report += ",\"span_stats\":" + SpanSummaryJson(*Io.m_SpanStats);
+	}
 	if (Exit)
 	{
 		Report += ",\"error\":" + Quote(Error) + ",\"failed_step\":" + std::to_string(Completed);
-		if (Exit == 9 && Completed < Steps.size())
+		if ((Exit == 9 || Exit == 3) && Completed < Steps.size())
 		{
 			const auto& S = Steps[Completed];
 			Report += ",\"failure\":{\"name\":" + Quote(S.Name) + ",\"path\":" + Quote(S.Path) +

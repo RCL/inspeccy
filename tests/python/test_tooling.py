@@ -1,12 +1,11 @@
-"""Shared tools: no external programs, ROM or assembler required."""
+"""Native symbols, snapshot edits, identity and assembly queries through the CLI."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from inspeccy_tools import Snapshot, run_batch, BatchError, digest
 
 
 def main():
@@ -34,13 +33,26 @@ def main():
                        'fixture.asm|1||0|4|32768|F|Increment\n'
                        'fixture.asm|1||0|4|36864|F|Counter\n'
                        'fixture.asm|1||0|4|36864|F|Alias\n'
-                       'fixture.asm|1||0|-1|42|D|Answer\n')
+                       'fixture.asm|1||0|-1|42|D|Answer\n'
+                       'fixture.asm|1||0|-1|36864|F|UnbankedCounter\n'
+                       'fixture.asm|1||0|-1|32768|F|UnbankedIncrement\n')
         build = root/'build.json'
         subprocess.check_call([str(exe),'--write-manifest',str(build),
                                '--image',str(nex),'--sld',str(sld)],stdout=subprocess.DEVNULL)
-        def go(name, steps, resume=None, **kwargs):
-            return run_batch(exe,root/name,steps, resume=resume, nex=None if resume else nex,
-                             dump=True, extra=['--build-manifest',build, *kwargs.get('extra',[])])
+        def go(name, steps, resume=None, code=0, extra=(), **plan_fields):
+            folder = root/name
+            folder.mkdir()
+            plan, report, dump = (folder/p for p in ('batch.json', 'result.json', 'state.json'))
+            plan.write_text(json.dumps(dict(version=1, steps=steps, **plan_fields)))
+            command = [str(exe), '--batch', str(plan), '--batch-out', str(report),
+                       '--dump-out', str(dump), '--build-manifest', str(build), '--no-bmp', '--no-status']
+            command += ['--resume', str(resume)] if resume else ['--nex', str(nex)]
+            result = subprocess.run(command+list(extra), capture_output=True, text=True, timeout=30)
+            assert result.returncode == code, (name, result.returncode, result.stdout, result.stderr)
+            return (json.loads(report.read_text()) if report.exists() else dict(stderr=result.stderr)), dump
+
+        def digest(path): return hashlib.sha1(path.read_bytes()).hexdigest()
+        def read_dump(path): return json.loads(path.read_text())
         setup = [dict(op='set',registers={'SP':0xbf00,'IFF1':0,'IFF2':0,'HALTED':0,'EI_PENDING':0}),
                  dict(op='write_value',symbol='Counter',type='u32le',value={'symbol':'Answer'})]
         r, dump = go('named',setup+[
@@ -48,51 +60,45 @@ def main():
             dict(op='expect_value',symbol='Alias',type='u32le',value=43),
             dict(op='read_value',name='count',symbol='Counter',type='u32le')])
         assert r['observations'][0]['value'] == 43
-        saved = Snapshot(dump)
-        original_text = dict(saved.data['ram'])
-        assert saved.data['nex']['sha1'] == digest(nex)
-        assert len(saved.banks[0]) == 16384 and not any(saved.banks[0])
-        saved.banks[2][0x1000] = 99
-        moved = root/'moved'; moved.mkdir()
-        edited = saved.save(moved/'edited.json')
-        reread = Snapshot(edited)
-        assert reread.banks == saved.banks and reread.data['nex']['path'] == str(nex)
-        assert all(v == saved.data['ram'][k] for k,v in original_text.items() if k != 'bank_2')
-        saved.banks[2] = bytearray(16384)
-        saved.save(edited)
-        assert not any(Snapshot(edited).banks[2])
-        saved.save(moved/'again.json')
-        assert edited.read_bytes() == (moved/'again.json').read_bytes()
-        try:
-            go('failure',[dict(op='repeat',count=2,steps=[
-                dict(op='expect_value',name='counter assertion',symbol='Counter',type='u32le',value=100)])],resume=dump)
-            assert False
-        except BatchError as e:
-            f=e.report['failure']
-            assert f['name']=='counter assertion' and 'repeat[0]' in f['path']
-            assert f['expected_hex']=='64000000' and f['actual_hex']=='2B000000'
-            assert len(f['mmu'])==8 and f['symbol']=='Counter'
-        try:
-            go('mapping',[dict(op='nextreg',index=0x54,value=6),
-                          dict(op='call',symbol='Increment',return_pc=0x8fff,cycles=1000)])
-            assert False
-        except BatchError as e: assert 'not mapped' in str(e)
-        # A relocated resume preserves the original NEX identity. Rebuilding
-        # that NEX is rejected; an explicit override retains old provenance.
+        original = read_dump(dump)
+        assert original['nex']['sha1'] == digest(nex)
+        failure, _ = go('unmapped', [dict(op='read_value', symbol='UnbankedCounter', type='u8')], code=4)
+        assert 'symbol_slots' in failure['error']
+        go('unbanked', [dict(op='call', symbol='UnbankedIncrement', return_pc=0x8fff, cycles=1000),
+                       dict(op='expect', left=dict(symbol='UnbankedCounter', type='u8'),
+                            right=dict(symbol='Answer', add=2))], resume=dump, symbol_slots={'4':4})
+        # Edit and relocate without decoding dump banks in the test client.
+        moved = root/'moved'
+        r, edited = go('edit', [dict(op='write_value', symbol='Counter', type='u32le', value=99),
+                               dict(op='checkpoint', path='../moved/edited.json')], resume=dump)
+        edited = moved/'edited.json'
+        assert edited.is_file()
+        changed = read_dump(edited)
+        assert all(v == changed['ram'][k] for k,v in original['ram'].items() if k != 'bank_2')
+        go('relocated', [dict(op='expect_value', symbol='Counter', type='u32le', value=99)], resume=edited)
+        _, cleared = go('clear', [dict(op='fill', page=4, offset=0, length=8192, value=0),
+                                 dict(op='fill', page=5, offset=0, length=8192, value=0),
+                                 dict(op='expect_value', symbol='Counter', type='u32le', value=0)], resume=edited)
+        go('cleared_resume', [dict(op='expect_memory', page=4, offset=0, hex='00000000')], resume=cleared)
+        failure,_ = go('failure',[dict(op='repeat',count=2,steps=[
+            dict(op='expect_value',name='counter assertion',symbol='Counter',type='u32le',value=100)])],resume=dump,code=9)
+        f=failure['failure']
+        assert f['name']=='counter assertion' and 'repeat[0]' in f['path']
+        assert f['expected_hex']=='64000000' and f['actual_hex']=='2B000000'
+        assert len(f['mmu'])==8 and f['symbol']=='Counter'
+        failure,_ = go('mapping',[dict(op='nextreg',index=0x54,value=6),
+                                 dict(op='call',symbol='Increment',return_pc=0x8fff,cycles=1000)],code=9)
+        assert 'not mapped' in failure['error']
         old_hash=digest(nex)
         nex.write_bytes(nex.read_bytes()+b'new build')
-        try:
-            go('stale',[dict(op='read_regs')],resume=dump)
-            assert False
-        except BatchError as e: assert 'differs' in str(e)
+        failure,_ = go('stale',[dict(op='read_regs')],resume=dump,code=4)
+        assert 'differs' in failure['stderr']
         _, patched = go('patch',[dict(op='read_regs')],resume=dump,extra=['--allow-build-mismatch','test patch'])
-        assert Snapshot(patched).data['nex']['sha1']==old_hash
-        assert Snapshot(patched).data['nex']['identity_override']=='test patch'
+        assert read_dump(patched)['nex']['sha1']==old_hash
+        assert read_dump(patched)['nex']['identity_override']=='test patch'
         sld.write_text(sld.read_text()+'\n')
-        try:
-            go('stale_symbols',[dict(op='read_regs')],resume=dump,extra=['--allow-build-mismatch','test patch'])
-            assert False
-        except BatchError as e: assert 'symbol file differs' in str(e)
+        failure,_ = go('stale_symbols',[dict(op='read_regs')],resume=dump,code=4,extra=['--allow-build-mismatch','test patch'])
+        assert 'symbol file differs' in failure['stderr']
 
         # Mapping checks cover macro-expanded code, control flow and direct data.
         source=root/'gate.asm'
@@ -125,7 +131,7 @@ def main():
         # 16K SLD geometry is converted before physical lookup.
         sld.write_text('x|1||0|-1|-1|Z|pages.size:16384\nx|1||0|3|57344|F|High\n')
         assert asm('--asm-query','High','--sld',sld,'--source-root',root)['page']==7
-    print('PASS: shared snapshots, symbols, typed batches, identity, diagnostics, layout and bank contracts')
+    print('PASS: native snapshot edits, symbols, typed batches, identity, diagnostics, layout and bank contracts')
 
 
 if __name__=='__main__': main()

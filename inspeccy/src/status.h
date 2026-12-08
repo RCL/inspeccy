@@ -50,6 +50,7 @@ struct StatusReport
 	bool m_bLineIntEnabled = false;
 	uint64_t m_FrameIntPeriod = 0;
 	std::string m_IrqDiagnosticsJson; // already escaped, produced by the diagnostics writer
+	std::string m_SpanStatsJson; // likewise, from --span-stats
 
 	// AY
 	uint64_t m_AyWrites = 0;

@@ -1,10 +1,9 @@
 # Shared experiment and assembly tools
 
-These interfaces are ordinary CLI commands and Python modules. They have no
-model, plugin, ROM or server dependency. The Python here is only
-the optional snapshot/batch client glue, and needs 3.10+; everything that
-analyses or runs a program is in the C++ CLI, including the `--asm-*` and
-`--write-manifest` commands described below.
+Program experiments and analysis use the C++ CLI. Dump loading/writing,
+symbol resolution, build validation, batch assertions, screenshots and
+checkpoints all work without Python or a model-specific integration. Guest
+programs may still require their own ROMs and other inputs.
 
 ## Where the savings come from
 
@@ -14,30 +13,27 @@ save its resulting state, and choose the next batch after examining the result.
 It need not know the whole experiment in advance. Independent branches should
 start from independent states and virtual filesystems.
 
-When Python must edit a snapshot, `inspeccy_tools.Snapshot` retains the original
-text for unchanged RAM banks. It compares bank bytes on save, so direct bytearray
-edits and whole-bank replacements are detected too. Changed banks use Python's
-native hex formatter. Zero-elided banks are decoded as full zero-filled banks.
-File references are resolved against the input snapshot before relocation.
-The complete JSON is still written; this does not eliminate restore or dump I/O.
+Save the following as `experiment.json` beside an output directory:
 
-Add this directory to `PYTHONPATH` to use the optional adapters:
-
-```python
-from inspeccy_tools import Snapshot, run_batch
-
-state = Snapshot('ready.json')
-state.validate_build('program.build.json')
-state.banks[2][0x1000] = 42
-state.save('experiment/seed.json')
-report, final_dump = run_batch('inspeccy', 'experiment/run', [
-    {'op': 'read_value', 'symbol': 'Counter', 'type': 'u16le', 'name': 'counter'}
-], resume='experiment/seed.json', dump=True,
-   extra=['--build-manifest', 'program.build.json'])
+```json
+{"version":1,"steps":[
+  {"op":"write_value","symbol":"Counter","type":"u16le","value":42},
+  {"op":"expect","left":{"symbol":"Counter","type":"u16le"},"right":42},
+  {"op":"checkpoint","path":"experiment/seed.json"},
+  {"op":"capture","mode":"current","path":"experiment/seed.bmp"}
+]}
 ```
 
-`BatchError` includes the compact report and its path. The adapter defaults to
-no final dump; request `dump=True` to continue from the resulting state.
+```text
+inspeccy --resume ready.json --build-manifest program.build.json --batch experiment.json --batch-out result.json --no-dump --no-bmp --no-status
+```
+
+Use the actual symbol and fixture for your program. `checkpoint` relocates
+external references through the normal dump writer. `let` saves a baseline
+for deltas, `expect` compares values and metrics, and `repeat` can capture
+several points in one run. See the [batch guide](../docs/batch.md) for the
+format, capture modes, limits and resume caveats. Clients need only read the
+compact result, not decode RAM banks or parse SLD files.
 
 ## Build identity
 
@@ -143,7 +139,8 @@ failures, macro-independent bank errors, layout and 16K page conversion, driving
 the analysis through the CLI exactly as a caller would. `tests/cpp/test_asm_index.cpp`
 covers the index, the layout table and the bank lint directly, including what the
 lint refuses to conclude. `tests/python/test_batch.py` continues to cover the original
-numeric interface.
+numeric interface. `test_batch_native.py` checks captures, checkpoints,
+saved baselines, signed assertions and pre-execution artifact validation.
 
 Visual checkpoint caching, persistent processes/MCP, compressed dumps,
 automatic bridge generation and broad pointer analysis remain deferred. Fresh
@@ -182,8 +179,8 @@ checked-in binary stays portable.
 
 ## Skills for Codex and Claude Code
 
-The [Inspeccy Skills package](../plugins/inspeccy-skills/README.md) contains three shared
-skills for debugging, assembly analysis and Next graphics diagnosis. Run
+The [Inspeccy Skills package](../plugins/inspeccy-skills/README.md) contains four shared
+skills for debugging, assembly analysis, Next graphics and speed measurement. Run
 `python tools/install_agent_skills.py --client both` to install personal skill copies,
 or use the package's separate client manifests. The installer refuses unknown
 overwrites and local edits; subsequent owned updates use `--update`.
@@ -192,3 +189,11 @@ Skills reduce repeated tool discovery and fixture/mapping mistakes. Their short
 entry points load specialised recipes only when needed. Execution remains in
 the same CLI for either client. No quantitative token saving or
 identical model behaviour is claimed.
+
+## Optional maintenance scripts
+
+Python 3.10+ is used by the skill installer, regression drivers, host performance
+benchmarks and opcode-table generation/verification. These maintain or test
+Inspeccy itself; they are not required to develop a guest program through its
+native CLI. `perf_benchmark.py` measures process runtime with and without tracing;
+`perf_benchmark_all.py` and its shell entry point run configured workloads.

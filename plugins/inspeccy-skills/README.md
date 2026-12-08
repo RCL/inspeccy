@@ -1,12 +1,15 @@
 # Inspeccy Skills
 
-Shared skills: `inspeccy-debug`, `inspeccy-z80-layout`, `inspeccy-next-graphics`.
+Shared skills: `inspeccy-debug`, `inspeccy-z80-layout`, `inspeccy-next-graphics`,
+`inspeccy-speed-optimizing`.
 The same files work in Codex and Claude Code. The two plugin manifests provide
 client packaging metadata; no MCP service or model-dependent executor is needed.
 
 Install/build Inspeccy separately and expose it through project configuration
-or PATH. Assembly analysis runs in the CLI. Python 3.10+ is needed for the
-installer and optional adapters in `tools` (installed at `share/inspeccy/tools`).
+or PATH. Assembly analysis, dump edits, symbol handling, assertions and
+capture/checkpoint batches run in the C++ CLI. Python 3.10+ is needed only
+if using the optional standalone skill installer; plugin loading and the
+agent recipes do not require Python.
 Tools and project files must be accessible in the agent's environment. Capability queries detect older executables.
 
 For standalone personal skills, run from Inspeccy's tools directory:
@@ -15,7 +18,7 @@ For standalone personal skills, run from Inspeccy's tools directory:
 python install_agent_skills.py --client both
 ```
 
-This copies the three skills to `~/.agents/skills` and `~/.claude/skills` without
+This copies the skills to `~/.agents/skills` and `~/.claude/skills` without
 changing global settings, hooks or marketplaces. Existing different skills are
 preserved unless `--update` is supplied. Updates are limited to files recorded
 by a previous installation and reject local edits. Use `--destination <directory>`

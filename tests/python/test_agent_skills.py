@@ -27,7 +27,7 @@ def main():
         root = Path(temp)
         roots = [root/'codex', root/'claude']
         installed = installer.install(package, roots)
-        assert len(installed) == 6
+        assert len(installed) == 2 * sum(1 for p in (package/'skills').iterdir() if p.is_dir())
         assert installer.install(package, roots) == installed
         for relative in ('SKILL.md', 'references/experiments.md'):
             assert (roots[0]/'inspeccy-debug'/relative).read_bytes() == (roots[1]/'inspeccy-debug'/relative).read_bytes()

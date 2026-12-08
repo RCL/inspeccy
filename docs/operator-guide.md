@@ -21,7 +21,9 @@ No firmware is bundled. Timex 2068 requires its HOME and EXROM images for ROM bo
 
 NEX/dot programs that execute only RAM code can run without firmware. The fallback interrupt stub is sufficient for some such programs, but is not a replacement BASIC or NextZXOS ROM. Programs calling other ROM routines need suitable firmware.
 
-TAP loading implements standard-speed blocks using the ROM loader path. It does not model arbitrary tape pulse formats or custom fast loaders. --tap-type-frame changes when automatic LOAD keystrokes begin.
+TAP loading defaults to instant blocks. It supports the Sinclair ROM's LD-BYTES entry at `$0556` and the alternate `$055E` entry with the request in `AF′`. Both LOAD and VERIFY use the mounted tape.
+
+Use `--tap-mode pulse` for loaders that read the EAR bit of port `$FE` themselves, or to capture the ROM's loading stripes. Pulse mode plays standard ROM timings with a one-second gap between blocks. `--tap-type-frame` sets the frame when automatic LOAD keystrokes and pulse playback begin. Both modes accept TAP format.
 
 TRD/SCL support is a read-only TR-DOS subset: standard raw TRD geometry or SCL file data, drive A, sector reads, basic seek/step commands, and ROM paging. Sector availability and seeks are simplified. It is not a general disk-controller timing model. --trdos auto enables paging when a disk or snapshot flag requires it; on/off/sna override that choice.
 
@@ -58,7 +60,7 @@ Outputs may still be produced when execution stops with a nonzero result. A summ
 
 Contention is enabled by default on models with implemented contended RAM. --contention off disables it. The current model uses the ULA phase pattern for covered accesses. The legacy --contention-x value is retained in metadata and for compatibility; it does not change that pattern.
 
-On the Next the same switch covers the 28 MHz read wait state: at NR $07 = 3 the FPGA holds every memory read machine cycle (opcode fetch, operand, data, stack, DMA source) for one extra T-state; writes and I/O are not delayed, and 3.5/7/14 MHz have no wait states. So 28 MHz is not a clean 8x of 3.5 MHz: a `nop` costs 5 T, `ld a,(hl)` 9 T. --contention off removes the wait state. The Next core's ULA contention at 3.5 MHz is not modeled.
+On the Next the same switch covers the 28 MHz read wait state: at NR $07 = 3 the FPGA holds every memory read machine cycle (opcode fetch, operand, data, stack, DMA source) for one extra T-state; writes and I/O are not delayed, and 3.5/7/14 MHz have no wait states. So 28 MHz is not a clean 8x of 3.5 MHz: a `nop` costs 5 T, `ld a,(hl)` 9 T. --contention off removes the wait state. At 3.5 MHz, NextReg $03 selects the corresponding classic RAM contention pattern and bank rules; NextReg $08 bit 6 disables it, and Pentagon timing is uncontended. This remains an instruction-level model, not a per-bus-cycle simulation. Turbo changes preserve video deadlines, fractional frame phase and the beam's partially drawn image.
 
 --cycle-exact on enables frame-locked video sampling and is the default. The name does not promise transistor-level accuracy for every device. --dispatch full forces the general CPU dispatcher for comparison with the automatically selected specialization.
 
@@ -83,7 +85,7 @@ Frame patterns for --video-out and --paper-out require exactly one integer conve
 
 ## Screenshots, video, audio, and metrics
 
---bmp-composite writes the composed visible display. --bmp-per-layer requests the diagnostic layer layout. --bmp-exact on uses the retained frame/replay path for the completed frame; --bmp-exact off draws from current state. These can differ when a program changes screen memory while the beam is drawing. --pixel-accurate enables the eager per-line path used for raster inspection. --video-out always implies --pixel-accurate.
+--bmp-composite writes the composed visible display. --bmp-per-layer requests the diagnostic layer layout. --bmp-exact on uses the retained frame/replay path for the completed frame; --bmp-exact off draws from current state. These can differ when a program changes screen memory while the beam is drawing. --pixel-accurate uses completed beam frames and never fills the unfinished tail from current RAM. It enables the eager path used for raster inspection. --video-out always implies --pixel-accurate. On the Next the whole frame is drawn in beam order. Ordinary, unscrolled, full-screen ULA with explicit 50 Hz Spectrum timing and no enhanced layers uses the same byte-fetch model as classic machines; memory writes use the same eight-T instruction-level latency. Mixed/enhanced displays retain the general compositor. Palette changes within an eight-pixel cell and exact FPGA subcycle timing remain approximate. Runtime NextReg $03 does not yet retune the CPU frame scheduler or every I/O decode; tests needing an original-machine period must set --frame-int explicitly. On the 48K, 128K, Pentagon and Timex machines the border and the paper are painted in beam order from the frame's recorded border writes, screen-memory writes and display-mode port writes, so tape-loading stripes, raster bars, attribute multicolour, split screens and mid-frame screen-bank or SCLD mode switches appear as the beam saw them; the ULA fetch model is the standard one (each pair of cells fetched in the 8 T before it is displayed), FLASH is not modelled, and the +2A/+3 is covered only through $7FFD. The Pentagon's paper starts 68 T after the phase the Spectrum ULAs use (first paper pixel at 17988 T after the interrupt, 320 lines of 224 T). Mid-frame drawing is evaluated per ULA fetch. R counts every HALT NOP slot begun and one increment per interrupt acknowledge. A halted CPU wakes at the end of the slot that straddles the interrupt. The ZX Evolution and Radastan encoders keep the flat border and the end-of-frame still.
 
 ~~~sh
 inspeccy --nex tests/data/nex/trace_workload.nex --seconds 2 --video-out frames/frame_%06d.bmp --audio-out run.wav --no-bmp --no-status --no-dump
@@ -91,22 +93,34 @@ inspeccy --nex tests/data/nex/trace_workload.nex --seconds 2 --video-out frames/
 
 --video-fps selects capture frequency; otherwise the model selects the default. --audio-rate accepts 8000..192000 Hz, default 44100. --audio-stereo selects abc, acb, or mono AY panning. WAV rendering mixes the modeled AY, DAC, and beeper sources. The Next's four 8-bit DACs follow its port map (A: $1F/$F1/$3F, B: $0F/$F3, C: $4F/$F9, D: $5F, B+C: $B3, A+D: $DF/$FB, decoded on the low byte); A and B are heard on the left, C and D on the right. $DF is always live; the others need NR $08 bit 3. --specdrum-out is a legacy alias for --audio-out.
 
---psg-out writes sampled AY registers at --psg-rate 50 or 60. It is a register capture, not sampled audio; sub-frame writes can be lost. --ts enables the second AY and writes a companion basename.2.psg. --no-ay disables AY emulation.
+--psg-out writes sampled AY registers at --psg-rate 50 or 60. It is a register capture, not sampled audio; sub-frame writes can be lost. --ts enables the second AY and writes a companion basename.2.psg. A Next run (--machine next50/next60, --nex or --dot) always has the Next's three AYs, selected by $FF/$FE/$FD once NR_08 bit 1 enables TurboSound, so --ts is implied there; --audio-out renders all three, while the PSG capture covers the first two. On a Next the capture ticks once per frame interrupt at any CPU speed. --no-ay disables AY emulation.
 
 --motion-out and --histogram-out write per-frame CSV measurements. --paper-out writes paper-area images, with --metrics-block controlling block averaging. These are comparison aids, not perceptual correctness scores.
 
-tools/snapshot_periodic.py replays the original source for each timestamp, preserves its inspection dump, and mounts a requested VFS read-only. It stops on failure or early program termination. Existing selected outputs require --force; unrelated files are retained. The PowerShell wrapper calls the same Python implementation.
+For selected captures and resumable states in one run, use native `--batch`
+with repeated `run`, `capture` and `checkpoint` operations. The
+[batch guide](batch.md#capture-and-checkpoint-steps) gives a complete plan.
+Choose `capture` mode `completed` with `--pixel-accurate` for the last full
+frame, or `current` for a still of stopped state. `{step}` gives repeated
+artifacts distinct names. Batch cycle intervals follow CPU cycles, not elapsed
+seconds across turbo changes; `--video-fps` provides regular video cadence.
+Use `--vfs-readonly` when the experiment should not change mounted files.
 
 ## JSON dump and resume
 
 `--dump-out` writes inspectable JSON and `--resume` restores the serialized
 state. This includes CPU and memory state, Next registers, Copper, DMA, CTC,
-sprites, the CLI's one/two AY chips, tape and TR-DOS position, virtual file
+sprites, the configured AY chips, tape and TR-DOS position, virtual file
 handles, input-script progress and relevant execution options. Statistics
 and counters continue. The [resume regression](../tests/python/test_resume_equivalence.py)
 compares split and uninterrupted runs for the covered workloads.
 
-UART FIFOs and live host-side UART processes are not serialized. Interrupt
+Native `checkpoint` steps use this same format and writer; `--no-dump` suppresses
+only the final automatic dump. Native `fill`, `write_value` and symbolic batch
+operations edit loaded state without a separate dump parser.
+
+UART FIFOs, live host-side UART processes and completed video-frame history
+are not serialized. Interrupt
 diagnostic history starts afresh on each invocation. A dump is therefore
 not a complete checkpoint for every possible peripheral configuration.
 Keep external files and the emulator build unchanged when comparing resumes.
@@ -188,7 +202,9 @@ See the [test guide](../tests/README.md) for the regression suite and prerequisi
 
 Use [batch experiments](batch.md) for ordered patches, bounded runs and
 assertions. [Diagnostics](diagnostics.md) describes `--inspect-out`, device
-queries and IRQ attribution. `--capabilities` reports these interfaces as JSON.
+queries, IRQ attribution and span statistics (`--span-stats`: cycles between two
+program locations against the frame). `--capabilities` reports these interfaces
+as JSON.
 
 `--uart-pi loop` connects a loopback peer; `--uart-pi "COMMAND"` connects a
 child process through stdin/stdout. `--uart-esp` selects the other channel.

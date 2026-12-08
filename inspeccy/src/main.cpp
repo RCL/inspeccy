@@ -19,6 +19,7 @@
 #include "io.h"
 #include "uart.h"
 #include "irq_report.h"
+#include "span_report.h"
 #include "diagnostic_json.h"
 #include "memory.h"
 #include "nextzxos.h"
@@ -220,6 +221,7 @@ int main(int Argc, char** Argv)
 				A.m_TapTypeFrame = DO.m_TapTypeFrame;
 				A.m_bTapTypeFrameSet = DO.m_bTapTypeFrameSet;
 			}
+			A.m_bTapPulse = A.m_bTapPulse || DO.m_bTapPulse;
 		}
 		// Apply CLI overrides (explicit CLI wins; otherwise use dump's path).
 		// Dump paths are stored relative to the dump file; resolve them against
@@ -747,6 +749,26 @@ int main(int Argc, char** Argv)
 			}
 			Tape.SetCursor(size_t(Cursor));
 			Tape.RestoreCounters(Bytes, Blocks);
+			Tape.SetPulseMode(A.m_bTapPulse);
+			if (A.m_bTapPulse)
+			{
+				// The motor as the dump left it (absent = armed, not started).
+				uint64_t Arm = UINT64_MAX, StartNs = 0;
+				bool bStarted = false;
+				const JsonValue* Ac = T->Find("motor_arm_cycle");
+				const JsonValue* St = T->Find("motor_started");
+				const JsonValue* Sn = T->Find("motor_start_nanos");
+				if ((Ac && !Ac->TryAsUInt(Arm)) || (Sn && !Sn->TryAsUInt(StartNs)))
+				{
+					fprintf(stderr, "resume load error: invalid tape motor\n");
+					return 3;
+				}
+				if (St && St->IsBool())
+				{
+					bStarted = St->m_bB;
+				}
+				Tape.RestoreMotor(Arm, bStarted, StartNs);
+			}
 		}
 	}
 	if (bResuming)
@@ -789,13 +811,15 @@ int main(int Argc, char** Argv)
 	{
 		// Cold boot: map the ROM and start the CPU at reset ($0000). The ROM
 		// brings up BASIC; the auto-typed LOAD "" (added to the input stream
-		// below) drives it, and the LD-BYTES trap serves the tape blocks.
+		// below) drives it, and the LD-BYTES trap serves the tape blocks - or,
+		// in pulse mode, the ROM loader reads them off the EAR bit itself.
 		std::string TapErr;
 		if (!Tape.Load(A.m_TapPath.c_str(), TapErr))
 		{
 			fprintf(stderr, ".tap error: %s\n", TapErr.c_str());
 			return 3;
 		}
+		Tape.SetPulseMode(A.m_bTapPulse);
 		if (A.m_Machine == MachineModel::kMachineModelSpectrumPlus2A ||
 			A.m_Machine == MachineModel::kMachineModelSpectrumPlus3)
 		{
@@ -894,6 +918,9 @@ int main(int Argc, char** Argv)
 			fprintf(stderr, "128K SNA has TR-DOS flag set; --rom-trdos required\n");
 			return 4;
 		}
+		// The header's border colour, as for .z80: until the program wrote
+		// port $FE the frame used to show the default white border instead.
+		Mem.SetBorderColour(Load.m_Border);
 	}
 
 	// Classic snapshots do not store the +3's second paging latch. Select
@@ -930,6 +957,14 @@ int main(int Argc, char** Argv)
 			fprintf(stderr, "warning: --machine 48k on a 128K SNA - paging and timing will not match\n");
 		}
 	}
+
+	// A Next has three AYs whether or not --ts was given: the second and third
+	// answer the $FF/$FE/$FD chip select once NR_08 bit 1 enables TurboSound,
+	// as on the board. With one chip modelled a TurboSound tune wrote every
+	// chip's registers into the first and the rendered music was garbage.
+	const bool bNextAys = !A.m_DotPath.empty() || !A.m_NexPath.empty() ||
+		A.m_Machine == MachineModel::kMachineModelNext50 || A.m_Machine == MachineModel::kMachineModelNext60;
+	A.m_bTurboSound = A.m_bTurboSound || bNextAys;
 
 	// ---- Nominal machine clock. The machine is final by here (--machine,
 	// NEX header, SNA kind default, or resume dump), so resolve the effective
@@ -1096,7 +1131,8 @@ int main(int Argc, char** Argv)
 	for (const std::string* Path :
 		{&A.m_SnaPath, &A.m_Z80Path, &A.m_TapPath, &A.m_DckPath, &A.m_TrdPath, &A.m_Rom48Path, &A.m_Rom128Path,
 			&A.m_RomTrdPath, &A.m_RomPlus3Path, &A.m_RomZxEvoPath, &A.m_RomZxUnoPath, &A.m_InputPath, &A.m_ResumePath,
-			&A.m_DotPath, &A.m_NexPath, &A.m_BatchPath, &A.m_BuildManifestPath, &A.m_IrqDiagnosticsPath})
+			&A.m_DotPath, &A.m_NexPath, &A.m_BatchPath, &A.m_BuildManifestPath, &A.m_IrqDiagnosticsPath,
+			&A.m_SpanStatsPath})
 	{
 		OutputFiles.AddInput(*Path);
 	}
@@ -1110,7 +1146,8 @@ int main(int Argc, char** Argv)
 	}
 	for (const std::string* Path : {&A.m_AudioOutPath, &A.m_PsgOutPath, &A.m_MotionOutPath, &A.m_HistogramOutPath,
 			 &A.m_CoverageOutPath, &A.m_OptimizeOutPath, &A.m_StatusOutPath, &A.m_BmpOutPath, &A.m_DumpOutPath,
-			 &A.m_TraceOutBinPath, &A.m_BatchOutPath, &A.m_InspectOutPath, &A.m_IrqDiagnosticsOutPath})
+			 &A.m_TraceOutBinPath, &A.m_BatchOutPath, &A.m_InspectOutPath, &A.m_IrqDiagnosticsOutPath,
+			 &A.m_SpanStatsOutPath})
 	{
 		OutputFiles.AddOutput(*Path);
 	}
@@ -1181,6 +1218,19 @@ int main(int Argc, char** Argv)
 		catch (const std::exception& E)
 		{
 			fprintf(stderr, "IRQ diagnostics: %s\n", E.what());
+			return 4;
+		}
+	}
+	SpanStats Spans;
+	if (!A.m_SpanStatsPath.empty())
+	{
+		try
+		{
+			LoadSpanStats(A.m_SpanStatsPath, Mem, SldMap, BoundSymbols, Spans);
+		}
+		catch (const std::exception& E)
+		{
+			fprintf(stderr, "span statistics: %s\n", E.what());
 			return 4;
 		}
 	}
@@ -1301,6 +1351,7 @@ int main(int Argc, char** Argv)
 	{
 		AutoTypeParams TP;
 		TP.m_StartFrame = A.m_TapTypeFrame;
+		const uint64_t Period = FrameIntPeriodFor(A.m_Machine, A.m_Mhz);
 		if (!A.m_bTapTypeFrameSet)
 		{
 			// The default start frame is calibrated on the 48K's 69888-cycle
@@ -1308,7 +1359,6 @@ int main(int Argc, char** Argv)
 			// the K cursor. On short-frame machines (ts2068: 58688 T, 60 Hz)
 			// frame 96 arrives too early and the keystrokes garble - convert
 			// the reference to wall seconds, then to this machine's frames.
-			const uint64_t Period = FrameIntPeriodFor(A.m_Machine, A.m_Mhz);
 			const double RefSeconds = double(A.m_TapTypeFrame) * (69888.0 / 3'500'000.0);
 			TP.m_StartFrame = uint64_t(RefSeconds * (A.m_Mhz * 1'000'000.0) / double(Period) + 0.999);
 		}
@@ -1323,6 +1373,13 @@ int main(int Argc, char** Argv)
 							   A.m_Machine == MachineModel::kMachineModelSpectrumPlus2A ||
 							   A.m_Machine == MachineModel::kMachineModelSpectrumPlus3;
 		Input.AddEvents(bMenuBoot ? BuildEnterEvents(TP) : BuildLoadBlankEvents(TP));
+		// Pulse mode: press PLAY as the typing starts. The header's pilot tone
+		// runs five seconds and the ROM needs a quarter of a second of it once
+		// LOAD "" is in, so the keystrokes have ample room.
+		if (A.m_bTapPulse)
+		{
+			Tape.ArmMotor(TP.m_StartFrame * Period);
+		}
 	}
 	// --trd-run: two-stage RANDOMIZE USR 15619 / RUN "name" auto-type. Stage 1
 	// starts after the 48K boot reaches the K prompt (~130 frames) and runs ~9
@@ -1378,7 +1435,8 @@ int main(int Argc, char** Argv)
 		return 4;
 	}
 	AyState Ay;
-	AyState Ay2; // TurboSound second chip (--ts); inert otherwise
+	AyState Ay2; // TurboSound second chip (--ts, and always on a Next); inert otherwise
+	AyState Ay3; // the Next's third chip
 	std::unique_ptr<PsgCapture> Capture;
 	std::unique_ptr<PsgCapture> Capture2;
 	if (!A.m_PsgOutPath.empty())
@@ -1437,6 +1495,12 @@ int main(int Argc, char** Argv)
 				(Capture2 && !LoadPsgFromDump(DumpRoot, *Capture2, Err, "psg2"))))
 		{
 			fprintf(stderr, "resume ay2 error: %s\n", Err.c_str());
+			return 3;
+		}
+		const JsonValue* DumpAy3 = DumpRoot.Find("ay3");
+		if (bNextAys && DumpAy3 && DumpAy3->IsObject() && !LoadAyFromDump(DumpRoot, Ay3, Err, "ay3"))
+		{
+			fprintf(stderr, "resume ay3 error: %s\n", Err.c_str());
 			return 3;
 		}
 	}
@@ -1716,6 +1780,21 @@ int main(int Argc, char** Argv)
 	BeamHookCtx BeamCtx;
 	const bool bVideoOut = !A.m_VideoOutPattern.empty();
 	const bool bBeam = Mem.IsNext() && (bVideoOut || A.m_bPixelAccurate);
+	// Machines without the drawer: their frame encoders paint the border and
+	// the paper in beam order from a timeline of border changes, screen writes
+	// and display-mode port writes (tape loader stripes, raster bars,
+	// multicolour, split screens) once the run is pixel-accurate; the phase
+	// anchors it like the drawer's, the cycle pointer stamps the writes.
+	if (Mem.IsPixelAccurate() && !Mem.IsNext())
+	{
+		Mem.EnableRasterTimeline(FrameIntPeriod, LinesPerFrameFor(A.m_Machine), TopBorderLinesFor(A.m_Machine),
+								 PaperOffsetTFor(A.m_Machine));
+		Mem.SetCyclePtr(&Cpu.m_Cycles);
+		if (FrameIntPeriod != 0 && Cpu.m_NextFrameIntCycle != UINT64_MAX && !(bResuming && DumpRoot.Find("bus")))
+		{
+			Mem.SetFrameIntPhase(Cpu.m_NextFrameIntCycle % FrameIntPeriod);
+		}
+	}
 	if (bBeam)
 	{
 		// Frame-origin phase alignment (raster line 0 == the ULA interrupt) - the
@@ -1887,11 +1966,15 @@ int main(int Argc, char** Argv)
 	if (!A.m_TapPath.empty())
 	{
 		Io.m_Tape = &Tape;
-	} // arms the LD-BYTES ($0556) trap
+	} // arms the LD-BYTES ($0556) trap, or the EAR bit in pulse mode
 	if (A.m_bTurboSound)
 	{
 		Io.m_Ay2 = &Ay2; // arms the $F8-$FF chip select in WriteIoPort
 		Io.m_Capture2 = Capture2.get();
+	}
+	if (bNextAys)
+	{
+		Io.m_Ay3 = &Ay3; // and the Next's $FF/$FE/$FD three-chip decode
 	}
 	Io.m_BudgetPtr = &Budget;
 	Io.m_UserSeconds = A.m_Seconds;
@@ -1948,7 +2031,7 @@ int main(int Argc, char** Argv)
 	// pixel-accurate / video paths are already exact and skip this; runs without
 	// stats ticks (--no-status) have no frame cadence to hang it on.
 	FrameExact FrameEx;
-	const bool bFrameExact = A.m_bBmpExact && !A.m_bNoBmp && !bBeam && Cpu.m_StatsTickPeriod != 0;
+	const bool bFrameExact = A.m_bBmpExact && !A.m_bNoBmp && !Mem.IsPixelAccurate() && Cpu.m_StatsTickPeriod != 0;
 	if (bFrameExact)
 	{
 		FrameExact::LiveRefs R;
@@ -1958,6 +2041,7 @@ int main(int Argc, char** Argv)
 		R.m_Dma = DmaPtr;
 		R.m_Ay = &Ay;
 		R.m_Ay2 = A.m_bTurboSound ? &Ay2 : nullptr;
+		R.m_Ay3 = bNextAys ? &Ay3 : nullptr;
 		R.m_Tape = A.m_TapPath.empty() ? nullptr : &Tape;
 		R.m_Input = InputPtr;
 		R.m_Trd = &Trd;
@@ -2088,39 +2172,9 @@ int main(int Argc, char** Argv)
 		}
 		Context.UpdatePrefix();
 
-		// Rescale FrameIntPeriod so the 50 Hz interrupt cadence stays at
-		// 50 Hz in wall-clock terms (which means more cycles between fires
-		// when the CPU is faster). Re-arm the next deadline against the
-		// new period, anchored at "now" so we don't immediately fire.
+		// Preserve the video phase across CPU speed changes.
 		const uint64_t OldFramePeriod = IoRef.m_Cpu->m_FrameIntPeriod;
-		if (IoRef.m_Cpu->m_FrameIntPeriod > 0)
-		{
-			const uint64_t NewPeriod = uint64_t(double(IoRef.m_Cpu->m_FrameIntPeriod) * NewMhz / OldMhz + 0.5);
-			IoRef.m_Cpu->m_FrameIntPeriod = NewPeriod;
-			IoRef.m_Cpu->m_NextFrameIntCycle = IoRef.m_Cpu->m_Cycles + NewPeriod;
-			// The beam drawer's frame boundaries (and the frame phase it sets
-			// from them) move onto the new grid with the interrupt: left on
-			// the old one they stepped by the new period from a stale anchor,
-			// a fraction of a frame out, and the copper - realigned to that
-			// phase - skipped its later WAITs every frame.
-			if (IoRef.m_NextBeamFrameCycle != 0 && IoRef.m_NextBeamFrameCycle != UINT64_MAX)
-			{
-				IoRef.m_NextBeamFrameCycle = IoRef.m_Cpu->m_NextFrameIntCycle;
-			}
-			// The /INT pulse is ULA-timed, so in CPU T-states it scales with the clock too.
-			IoRef.m_Cpu->m_IntWindow = uint64_t(double(IoRef.m_Cpu->m_IntWindow) * NewMhz / OldMhz + 0.5);
-			// Keep the copper's / beam drawer's frame-origin grid in step with
-			// the rescaled frame period.
-			IoRef.m_Mem.SetFrameIntPeriodHint(NewPeriod);
-			// Re-arm the line interrupt against the new period (line -> cycle
-			// depends on cycles-per-line). Anchored at "now" so it doesn't fire
-			// immediately.
-			if (IoRef.m_Cpu->m_bLineIntEnabled)
-			{
-				IoRef.m_Cpu->m_NextLineIntCycle = IoRef.m_Mem.CycleOfRasterLine(IoRef.m_Cpu->m_LineIntLine,
-					IoRef.m_Cpu->m_Cycles, IoRef.m_Cpu->m_NextFrameIntCycle, IoRef.m_Cpu->m_FrameIntPeriod);
-			}
-		}
+		RescaleVideoClock(IoRef, OldMhz, NewMhz);
 
 		// Same rescale for the --video-out frame cadence: keep N frames per
 		// emulated wall-clock second regardless of turbo.
@@ -2135,6 +2189,20 @@ int main(int Argc, char** Argv)
 			IoRef.m_Video->m_NextEmitCycle = bLocked
 												 ? IoRef.m_Cpu->m_NextFrameIntCycle
 												 : IoRef.m_Cpu->m_Cycles + uint64_t(double(DEmit) * NewMhz / OldMhz + 0.5);
+		}
+
+		// ... and for the --psg-out tick: one register snapshot a frame interrupt
+		// at any clock. Left alone a 28 MHz run wrote eight .psg frames a frame.
+		if (IoRef.m_Cpu->m_PsgTickPeriod > 0 && IoRef.m_Cpu->m_NextPsgTickCycle != UINT64_MAX)
+		{
+			const uint64_t DTick = (IoRef.m_Cpu->m_NextPsgTickCycle > IoRef.m_Cpu->m_Cycles)
+									   ? (IoRef.m_Cpu->m_NextPsgTickCycle - IoRef.m_Cpu->m_Cycles)
+									   : 0;
+			const bool bLocked = OldFramePeriod != 0 && IoRef.m_Cpu->m_PsgTickPeriod == OldFramePeriod;
+			IoRef.m_Cpu->m_PsgTickPeriod = uint64_t(double(IoRef.m_Cpu->m_PsgTickPeriod) * NewMhz / OldMhz + 0.5);
+			IoRef.m_Cpu->m_NextPsgTickCycle = bLocked
+												  ? IoRef.m_Cpu->m_NextFrameIntCycle
+												  : IoRef.m_Cpu->m_Cycles + uint64_t(double(DTick) * NewMhz / OldMhz + 0.5);
 		}
 
 		// ... and for the metrics sampler, for the same reason. Without it a
@@ -2190,8 +2258,9 @@ int main(int Argc, char** Argv)
 	// contended RAM (48K / 128K / Timex): a demo developed against an
 	// uncontended emulator silently overbudgets, so modelling it is the useful
 	// default. `--contention off` opts out (e.g. for a clean cycle-count bug
-	// hunt); the flag is inert on machines without contended RAM (Pentagon,
-	// Next). The model is the exact ULA 6,5,4,3,2,1,0,0 pattern (see
+	// hunt); the flag is inert on machines without contended RAM (Pentagon).
+	// Next selects classic contention by its current timing and speed. The
+	// model is the ULA 6,5,4,3,2,1,0,0 pattern (see
 	// memory.h ContendPattern), not the old flat average.
 	// Live CPU clock for time-dependent NextReg read-backs (NR $1E/$1F) and the
 	// classic floating bus.
@@ -2261,7 +2330,7 @@ int main(int Argc, char** Argv)
 			uint8_t Op[8] = {0};
 			for (int IdxI = 0; IdxI < 8; ++IdxI)
 			{
-				Op[IdxI] = M.Rd(uint16_t(C.PC - 8 + IdxI));
+				M.DebugPeek(uint16_t(C.PC - 8 + IdxI), Op[IdxI]);
 			}
 			fprintf(stderr,
 				"WATCH: PC=$%04X (next instr; writer is just before)\n"
@@ -2391,11 +2460,205 @@ int main(int Argc, char** Argv)
 			Mem.m_OnLineIntChangeUser, (kR22 & 0x02) != 0, (uint32_t(kR22 & 0x01) << 8) | kR23, (kR22 & 0x04) != 0);
 	}
 
+	const char* MachineName = (A.m_Machine == MachineModel::kMachineModelSpectrum48K)	   ? "spectrum48k"
+							  : (A.m_Machine == MachineModel::kMachineModelSpectrum128K)   ? "spectrum128k"
+							  : (A.m_Machine == MachineModel::kMachineModelPentagon128)	   ? "pentagon128"
+							  : (A.m_Machine == MachineModel::kMachineModelNext50)		   ? "next50"
+							  : (A.m_Machine == MachineModel::kMachineModelNext60)		   ? "next60"
+							  : (A.m_Machine == MachineModel::kMachineModelTs2068)		   ? "ts2068"
+							  : (A.m_Machine == MachineModel::kMachineModelTc2068)		   ? "tc2068"
+							  : (A.m_Machine == MachineModel::kMachineModelTc2048)		   ? "tc2048"
+							  : (A.m_Machine == MachineModel::kMachineModelZxEvo)		   ? "zxevo"
+							  : (A.m_Machine == MachineModel::kMachineModelZxUno)		   ? "zxuno"
+							  : (A.m_Machine == MachineModel::kMachineModelSpectrumPlus2A) ? "spectrumplus2a"
+							  : (A.m_Machine == MachineModel::kMachineModelSpectrumPlus3)  ? "spectrumplus3"
+																						   : "unknown";
+
+	// Final dumps and intermediate checkpoints use exactly the same serializer
+	// and live references. Snapshot paths are relocated by WriteDumpJson.
+	auto WriteCheckpoint = [&](const std::string& Path, std::string& Error) -> bool
+	{
+		DumpReport DR;
+		DR.m_Cpu = &Cpu;
+		DR.m_Mem = &Mem;
+		DR.m_Ay = &Ay;
+		DR.m_Capture = Capture.get();
+		DR.m_Ay2 = A.m_bTurboSound ? &Ay2 : nullptr;
+		DR.m_Ay3 = bNextAys ? &Ay3 : nullptr;
+		DR.m_Capture2 = Capture2.get();
+		DR.m_AyActive = Io.m_AyActive;
+		DR.m_Input = InputPtr;
+		DR.m_Trd = &Trd;
+		DR.m_Tape = A.m_TapPath.empty() ? nullptr : &Tape;
+		DR.m_DotVfs = DotCmdPtr;
+		DR.m_Dma = DmaPtr;
+		DR.m_Audio = Audio.get();
+		if (!A.m_CoverageOutPath.empty())
+		{
+			DR.m_CoverageMap = &CoverageMap;
+			DR.m_CoverageResetPc = Mem.m_CoverageResetPC;
+		}
+		if (Video)
+		{
+			DR.m_Recording.m_bVideo = true;
+			DR.m_Recording.m_VideoFrames = Video->m_FrameCounter;
+			DR.m_Recording.m_VideoNextEmit = Video->m_NextEmitCycle;
+			DR.m_Recording.m_VideoPeriod = Video->m_PeriodCycles;
+		}
+		if (Metrics)
+		{
+			DR.m_Recording.m_bMetrics = true;
+			DR.m_Recording.m_MetricsFrames = Metrics->m_FrameCounter;
+			DR.m_Recording.m_MetricsNextEmit = Metrics->m_NextEmitCycle;
+			DR.m_Recording.m_MetricsPeriod = Metrics->m_PeriodCycles;
+			DR.m_Recording.m_MetricsHistory = Metrics->m_History;
+		}
+		DR.m_Sprites = Sprites.get();
+		DR.m_MachineName = MachineName;
+		// Record the EFFECTIVE clock (= post-NR_07 turbo) so resume can
+		// budget cycles correctly. Io.CurrentMhz tracks turbo flips; A.Mhz
+		// is just the CLI default.
+		DR.m_Mhz = Io.m_CurrentMhz;
+		DR.m_NominalMhz = NominalMhzFor(A.m_Machine);
+		DR.m_ContentionX = Mem.ContentionOn() ? A.m_ContentionX : 0;
+		DR.m_FrameIntPeriod = Cpu.m_FrameIntPeriod;
+		DR.m_StatsTickPeriod = Cpu.m_StatsTickPeriod;
+		DR.m_WallNanos = Io.WallNanosNow(Cpu.m_Cycles);
+		DR.m_WallCheckpointNanos = Io.m_AccumulatedNanosAtCheckpoint;
+		DR.m_WallCheckpointCycle = Io.m_LastTurboCheckpointCycle;
+		if (!A.m_DotPath.empty())
+		{
+			DR.m_DotCmd.m_DotCmdPath = A.m_DotPath;
+			DR.m_DotCmd.m_ArgString = A.m_DotArg;
+			DR.m_DotCmd.m_LoadAddr = kDotcmdLoadAddr;
+			DR.m_DotCmd.m_BinarySize = bResuming ? DumpDot.m_BinarySize : DotCmdLoad.m_BinarySize;
+			DR.m_DotCmd.m_Code8KPage = bResuming ? DumpDot.m_Code8KPage : DotCmdLoad.m_Code8KPage;
+		}
+		if (!A.m_NexPath.empty())
+		{
+			DR.m_Nex.m_NexPath = A.m_NexPath;
+			DR.m_Nex.m_NexSha1 = LoadedNexSha;
+			DR.m_Nex.m_IdentityOverride =
+				A.m_AllowBuildMismatch.empty() ? DumpCfg.m_IdentityOverride : A.m_AllowBuildMismatch;
+			DR.m_Nex.m_Version = NexLoad.m_Version;
+			DR.m_Nex.m_NumBanks = NexLoad.m_NumBanks;
+			DR.m_Nex.m_ScreenFlags = NexLoad.m_ScreenFlags;
+			DR.m_Nex.m_Border = NexLoad.m_Border;
+			DR.m_Nex.m_EntryBank = NexLoad.m_EntryBank;
+			DR.m_Nex.m_InitialSP = NexLoad.m_InitialSP;
+			DR.m_Nex.m_InitialPC = NexLoad.m_InitialPC;
+			for (int IdxI = 0; IdxI < 3; ++IdxI)
+			{
+				DR.m_Nex.m_CoreVersion[IdxI] = NexLoad.m_CoreVersion[IdxI];
+			}
+			DR.m_Nex.m_bHasCopperCode = NexLoad.m_bHasCopperCode;
+			DR.m_Nex.m_bHasLoadingScreen = NexLoad.m_bHasLoadingScreen;
+			DR.m_Nex.m_bLoadingScreenApplied = NexLoad.m_bLoadingScreenApplied;
+			DR.m_Nex.m_BanksOffset = NexLoad.m_BanksOffset;
+			DR.m_Nex.m_BanksPresent = NexLoad.m_BanksPresent;
+			if (bResuming)
+			{
+				// A resume does not parse the NEX again: report the header
+				// facts the dump it came from recorded.
+				const DumpNexInfo& Prev = DumpCfg.m_Nex;
+				DR.m_Nex.m_Version = Prev.m_Version;
+				DR.m_Nex.m_NumBanks = Prev.m_NumBanks;
+				DR.m_Nex.m_ScreenFlags = Prev.m_ScreenFlags;
+				DR.m_Nex.m_Border = Prev.m_Border;
+				DR.m_Nex.m_EntryBank = Prev.m_EntryBank;
+				DR.m_Nex.m_InitialSP = Prev.m_InitialSP;
+				DR.m_Nex.m_InitialPC = Prev.m_InitialPC;
+				for (int IdxI = 0; IdxI < 3; ++IdxI)
+				{
+					DR.m_Nex.m_CoreVersion[IdxI] = Prev.m_CoreVersion[IdxI];
+				}
+				DR.m_Nex.m_bHasCopperCode = Prev.m_bHasCopperCode;
+				DR.m_Nex.m_bHasLoadingScreen = Prev.m_bHasLoadingScreen;
+				DR.m_Nex.m_bLoadingScreenApplied = Prev.m_bLoadingScreenApplied;
+				DR.m_Nex.m_BanksOffset = Prev.m_BanksOffset;
+				DR.m_Nex.m_BanksPresent = Prev.m_BanksPresent;
+			}
+		}
+		DR.m_Options.m_bResetTrap = A.m_bResetTrap;
+		DR.m_Options.m_bLenientUndocEd = A.m_bLenientUndocEd;
+		DR.m_Options.m_bNoCopper = A.m_bNoCopper;
+		DR.m_Options.m_bPixelAccurate = A.m_bPixelAccurate;
+		DR.m_Options.m_bAyEnabled = A.m_bAyEnabled;
+		DR.m_Options.m_bTurboSound = A.m_bTurboSound;
+		DR.m_Options.m_bVfsReadOnly = A.m_bVfsReadOnly;
+		DR.m_Options.m_IntWindowMode = A.m_IntWindowMode;
+		DR.m_Options.m_TapTypeFrame = A.m_TapTypeFrame;
+		DR.m_Options.m_bTapTypeFrameSet = A.m_bTapTypeFrameSet;
+		DR.m_Options.m_bTapPulse = A.m_bTapPulse;
+		DR.m_Options.m_InputTapFrames = A.m_InputTapFrames;
+		DR.m_Options.m_bInputLog = A.m_bInputLog;
+		DR.m_ExternalRefs.m_Rom48Path = A.m_Rom48Path;
+		DR.m_ExternalRefs.m_Rom128Path = A.m_Rom128Path;
+		DR.m_ExternalRefs.m_RomTrdPath = A.m_RomTrdPath;
+		DR.m_ExternalRefs.m_TrdDiskPath = A.m_TrdPath;
+		DR.m_ExternalRefs.m_InputScriptPath = A.m_InputPath;
+		DR.m_ExternalRefs.m_RomPlus3Path = A.m_RomPlus3Path;
+		DR.m_ExternalRefs.m_DckPath = A.m_DckPath;
+		DR.m_ExternalRefs.m_TapPath = A.m_TapPath;
+
+		return WriteDumpJson(DR, Path.c_str(), Error);
+	};
+	BatchArtifacts Artifacts;
+	Artifacts.Paths = OutputFiles;
+	Artifacts.Checkpoint = WriteCheckpoint;
+	const uint64_t CaptureHistoryStart = Cpu.m_Cycles;
+	Artifacts.Capture = [&](const std::string& Path, const std::string& Mode, std::string& Error) -> bool
+	{
+		if (Mode == "completed")
+		{
+			const auto& Timeline = Mem.GetRasterTimeline();
+			const uint64_t Period = bBeam ? Mem.GetFrameIntPeriodHint() : Timeline.m_Period;
+			const uint64_t Origin = Mem.FrameOriginFor(Cpu.m_Cycles, Period);
+			if (!Period || Origin < Period || Origin - Period < CaptureHistoryStart)
+			{
+				Error = "no completed display frame since starting or resuming this run";
+				return false;
+			}
+			if (bBeam)
+			{
+				Mem.FireBeamBoundary(Cpu.m_Cycles); // include pending Copper writes before drawing
+				if (!Beam.HasFrame())
+				{
+					Error = "no completed display frame yet";
+					return false;
+				}
+				return Beam.WriteBmp(Path.c_str(), Error);
+			}
+			if (!Timeline.m_bEnabled)
+			{
+				Error = "no completed display frame yet";
+				return false;
+			}
+			if (Mem.IsZxEvo() || Mem.IsZxUno())
+			{
+				Error = "completed capture is unavailable for this machine; use mode current";
+				return false;
+			}
+			Mem.SetRasterTimelineNow(Cpu.m_Cycles);
+			return WriteVisibleScreenBmp(Mem, Sprites.get(), Path.c_str(), Error);
+		}
+		// A current-state still must not silently use the classic raster history.
+		auto Still = std::make_unique<MemoryBus>(Mem);
+		Still->EnableRasterTimeline(0, 0, 0);
+		return Mode == "layers" ? WritePerLayerScreenBmp(*Still, Path.c_str(), Error)
+								: WriteVisibleScreenBmp(*Still, Sprites.get(), Path.c_str(), Error);
+	};
+
 	const auto kT0 = std::chrono::steady_clock::now();
 	if (!A.m_IrqDiagnosticsPath.empty())
 	{
 		Irq.InitialCycle = Cpu.m_Cycles;
 		Io.m_IrqDiagnostics = &Irq;
+	}
+	if (!A.m_SpanStatsPath.empty())
+	{
+		Spans.InitialCycle = Cpu.m_Cycles;
+		Io.m_SpanStats = &Spans;
 	}
 	RunSummary Sum{};
 	Sum.m_Result = RunResult::kRunResultBudgetReached;
@@ -2445,10 +2708,10 @@ int main(int Argc, char** Argv)
 	{
 #if INSPECCY_TRACE_SUPPORT
 		BatchExit = RunBatch(A.m_BatchPath, A.m_BatchOutPath, Cpu, Io, Budget, Writer.IsActive() ? &Writer : nullptr,
-			Sum, SldMap, BoundSymbols, InspectIdentity);
+			Sum, SldMap, BoundSymbols, InspectIdentity, Artifacts);
 #else
-		BatchExit = RunBatch(
-			A.m_BatchPath, A.m_BatchOutPath, Cpu, Io, Budget, nullptr, Sum, SldMap, BoundSymbols, InspectIdentity);
+		BatchExit = RunBatch(A.m_BatchPath, A.m_BatchOutPath, Cpu, Io, Budget, nullptr, Sum, SldMap, BoundSymbols,
+			InspectIdentity, Artifacts);
 #endif
 	}
 	else if (!A.m_bCreateInitialDump)
@@ -2485,6 +2748,7 @@ int main(int Argc, char** Argv)
 	const auto kT1 = std::chrono::steady_clock::now();
 	const double WallMs = std::chrono::duration<double, std::milli>(kT1 - kT0).count();
 	Io.m_IrqDiagnostics = nullptr;
+	Io.m_SpanStats = nullptr;
 	if (Io.m_Uart != nullptr)
 	{
 		Io.m_Uart->Flush((Mem.GetNextReg(0xA0) & 0x10) != 0);
@@ -2522,8 +2786,17 @@ int main(int Argc, char** Argv)
 		fprintf(stderr, "cannot write IRQ diagnostics: %s\n", A.m_IrqDiagnosticsOutPath.c_str());
 		bOutputFailed = true;
 	}
+	if (!A.m_SpanStatsPath.empty())
+	{
+		if (!DiagnosticJson::Write(
+				A.m_SpanStatsOutPath, SpanReportJson(Spans, Cpu.m_FrameIntPeriod, BoundSymbols, InspectIdentity)))
+		{
+			fprintf(stderr, "cannot write span statistics: %s\n", A.m_SpanStatsOutPath.c_str());
+			bOutputFailed = true;
+		}
+		fputs(SpanSummaryText(Spans).c_str(), stderr);
+	}
 
-	const int32_t CoverageResetPcAtEnd = Mem.m_CoverageResetPC; // for the dump: -1 once the reset fired
 	if (!A.m_CoverageOutPath.empty())
 	{
 		Mem.m_Coverage = nullptr; // stop marking before teardown
@@ -2646,15 +2919,9 @@ int main(int Argc, char** Argv)
 	if (!A.m_bNoBmp)
 	{
 		std::string BmpError;
-		// Finish the in-progress frame from the exit-cycle live state for a
-		// single --bmp-out (the frame the display would show at exit), UNLESS
-		// the copper is running - then its per-scanline register writes drive
-		// the remaining scanlines, so the last fully-scanned frame is kept.
-		// --video-out already emitted each frame at its boundary.
-		if (bBeam && A.m_VideoOutPattern.empty() && !Mem.Copper().m_bRunning)
-		{
-			Beam.Finish(Mem, Sprites.get());
-		}
+		// Pixel-accurate capture means a completed beam frame. Filling the
+		// unfinished frame from exit-state RAM invents pixels not yet scanned
+		// and mixes animation phases (especially at an IRQ breakpoint).
 		if (bBeam && !Beam.HasFrame())
 		{
 			fprintf(stderr, "warning: --pixel-accurate: the beam drawer produced no frame; "
@@ -2674,6 +2941,7 @@ int main(int Argc, char** Argv)
 		}
 		if (!bBmpWritten)
 		{
+			Mem.SetRasterTimelineNow(Cpu.m_Cycles);
 			bBmpWritten = (bBeam && Beam.HasFrame()) ? Beam.WriteBmp(A.m_BmpOutPath.c_str(), BmpError)
 						  : A.m_bBmpPerLayer
 							  ? WritePerLayerScreenBmp(Mem, A.m_BmpOutPath.c_str(), BmpError)
@@ -2713,6 +2981,11 @@ int main(int Argc, char** Argv)
 		{
 			SR.m_IrqDiagnosticsJson = "{\"path\":" + DiagnosticJson::Quote(A.m_IrqDiagnosticsOutPath) +
 									  ",\"summary\":" + IrqSummaryJson(Irq) + '}';
+		}
+		if (!A.m_SpanStatsPath.empty())
+		{
+			SR.m_SpanStatsJson = "{\"path\":" + DiagnosticJson::Quote(A.m_SpanStatsOutPath) +
+								 ",\"summary\":" + SpanSummaryJson(Spans) + '}';
 		}
 		// Unsupported-feature histograms for compatibility sweeps.
 		if (DotCmdPtr != nullptr)
@@ -2775,20 +3048,6 @@ int main(int Argc, char** Argv)
 	// Exact-state dump (default-on; --no-dump suppresses). MUST be written
 	// BEFORE SaveSna because SaveSna mutates Cpu.SP / pushes PC on the stack
 	// for 48K SNAs - we want the dump to reflect run-end state, not save-end.
-	const char* MachineName = (A.m_Machine == MachineModel::kMachineModelSpectrum48K)	   ? "spectrum48k"
-							  : (A.m_Machine == MachineModel::kMachineModelSpectrum128K)   ? "spectrum128k"
-							  : (A.m_Machine == MachineModel::kMachineModelPentagon128)	   ? "pentagon128"
-							  : (A.m_Machine == MachineModel::kMachineModelNext50)		   ? "next50"
-							  : (A.m_Machine == MachineModel::kMachineModelNext60)		   ? "next60"
-							  : (A.m_Machine == MachineModel::kMachineModelTs2068)		   ? "ts2068"
-							  : (A.m_Machine == MachineModel::kMachineModelTc2068)		   ? "tc2068"
-							  : (A.m_Machine == MachineModel::kMachineModelTc2048)		   ? "tc2048"
-							  : (A.m_Machine == MachineModel::kMachineModelZxEvo)		   ? "zxevo"
-							  : (A.m_Machine == MachineModel::kMachineModelZxUno)		   ? "zxuno"
-							  : (A.m_Machine == MachineModel::kMachineModelSpectrumPlus2A) ? "spectrumplus2a"
-							  : (A.m_Machine == MachineModel::kMachineModelSpectrumPlus3)  ? "spectrumplus3"
-																						   : "unknown";
-
 	// .SNA describes a 48K/128K Spectrum and nothing else: 16-bit CPU state,
 	// the standard banks and $7FFD. There is no field for the Timex SCLD mode
 	// or its DOCK/EXROM chunk map, nor for NextRAM, NextRegs, palettes or the
@@ -2810,129 +3069,8 @@ int main(int Argc, char** Argv)
 	bool bDumpWritten = false;
 	if (!A.m_bNoDump)
 	{
-		DumpReport DR;
-		DR.m_Cpu = &Cpu;
-		DR.m_Mem = &Mem;
-		DR.m_Ay = &Ay;
-		DR.m_Capture = Capture.get();
-		DR.m_Ay2 = A.m_bTurboSound ? &Ay2 : nullptr;
-		DR.m_Capture2 = Capture2.get();
-		DR.m_AyActive = Io.m_AyActive;
-		DR.m_Input = InputPtr;
-		DR.m_Trd = &Trd;
-		DR.m_Tape = A.m_TapPath.empty() ? nullptr : &Tape;
-		DR.m_DotVfs = DotCmdPtr;
-		DR.m_Dma = DmaPtr;
-		DR.m_Audio = Audio.get();
-		if (!A.m_CoverageOutPath.empty())
-		{
-			DR.m_CoverageMap = &CoverageMap;
-			DR.m_CoverageResetPc = CoverageResetPcAtEnd;
-		}
-		if (Video)
-		{
-			DR.m_Recording.m_bVideo = true;
-			DR.m_Recording.m_VideoFrames = Video->m_FrameCounter;
-			DR.m_Recording.m_VideoNextEmit = Video->m_NextEmitCycle;
-			DR.m_Recording.m_VideoPeriod = Video->m_PeriodCycles;
-		}
-		if (Metrics)
-		{
-			DR.m_Recording.m_bMetrics = true;
-			DR.m_Recording.m_MetricsFrames = Metrics->m_FrameCounter;
-			DR.m_Recording.m_MetricsNextEmit = Metrics->m_NextEmitCycle;
-			DR.m_Recording.m_MetricsPeriod = Metrics->m_PeriodCycles;
-			DR.m_Recording.m_MetricsHistory = Metrics->m_History;
-		}
-		DR.m_Sprites = Sprites.get();
-		DR.m_MachineName = MachineName;
-		// Record the EFFECTIVE clock (= post-NR_07 turbo) so resume can
-		// budget cycles correctly. Io.CurrentMhz tracks turbo flips; A.Mhz
-		// is just the CLI default.
-		DR.m_Mhz = Io.m_CurrentMhz;
-		DR.m_NominalMhz = NominalMhzFor(A.m_Machine);
-		DR.m_ContentionX = Mem.ContentionOn() ? A.m_ContentionX : 0;
-		DR.m_FrameIntPeriod = Cpu.m_FrameIntPeriod;
-		DR.m_StatsTickPeriod = Cpu.m_StatsTickPeriod;
-		DR.m_WallNanos = Io.WallNanosNow(Cpu.m_Cycles);
-		DR.m_WallCheckpointNanos = Io.m_AccumulatedNanosAtCheckpoint;
-		DR.m_WallCheckpointCycle = Io.m_LastTurboCheckpointCycle;
-		if (!A.m_DotPath.empty())
-		{
-			DR.m_DotCmd.m_DotCmdPath = A.m_DotPath;
-			DR.m_DotCmd.m_ArgString = A.m_DotArg;
-			DR.m_DotCmd.m_LoadAddr = kDotcmdLoadAddr;
-			DR.m_DotCmd.m_BinarySize = bResuming ? DumpDot.m_BinarySize : DotCmdLoad.m_BinarySize;
-			DR.m_DotCmd.m_Code8KPage = bResuming ? DumpDot.m_Code8KPage : DotCmdLoad.m_Code8KPage;
-		}
-		if (!A.m_NexPath.empty())
-		{
-			DR.m_Nex.m_NexPath = A.m_NexPath;
-			DR.m_Nex.m_NexSha1 = LoadedNexSha;
-			DR.m_Nex.m_IdentityOverride =
-				A.m_AllowBuildMismatch.empty() ? DumpCfg.m_IdentityOverride : A.m_AllowBuildMismatch;
-			DR.m_Nex.m_Version = NexLoad.m_Version;
-			DR.m_Nex.m_NumBanks = NexLoad.m_NumBanks;
-			DR.m_Nex.m_ScreenFlags = NexLoad.m_ScreenFlags;
-			DR.m_Nex.m_Border = NexLoad.m_Border;
-			DR.m_Nex.m_EntryBank = NexLoad.m_EntryBank;
-			DR.m_Nex.m_InitialSP = NexLoad.m_InitialSP;
-			DR.m_Nex.m_InitialPC = NexLoad.m_InitialPC;
-			for (int IdxI = 0; IdxI < 3; ++IdxI)
-			{
-				DR.m_Nex.m_CoreVersion[IdxI] = NexLoad.m_CoreVersion[IdxI];
-			}
-			DR.m_Nex.m_bHasCopperCode = NexLoad.m_bHasCopperCode;
-			DR.m_Nex.m_bHasLoadingScreen = NexLoad.m_bHasLoadingScreen;
-			DR.m_Nex.m_bLoadingScreenApplied = NexLoad.m_bLoadingScreenApplied;
-			DR.m_Nex.m_BanksOffset = NexLoad.m_BanksOffset;
-			DR.m_Nex.m_BanksPresent = NexLoad.m_BanksPresent;
-			if (bResuming)
-			{
-				// A resume does not parse the NEX again: report the header
-				// facts the dump it came from recorded.
-				const DumpNexInfo& Prev = DumpCfg.m_Nex;
-				DR.m_Nex.m_Version = Prev.m_Version;
-				DR.m_Nex.m_NumBanks = Prev.m_NumBanks;
-				DR.m_Nex.m_ScreenFlags = Prev.m_ScreenFlags;
-				DR.m_Nex.m_Border = Prev.m_Border;
-				DR.m_Nex.m_EntryBank = Prev.m_EntryBank;
-				DR.m_Nex.m_InitialSP = Prev.m_InitialSP;
-				DR.m_Nex.m_InitialPC = Prev.m_InitialPC;
-				for (int IdxI = 0; IdxI < 3; ++IdxI)
-				{
-					DR.m_Nex.m_CoreVersion[IdxI] = Prev.m_CoreVersion[IdxI];
-				}
-				DR.m_Nex.m_bHasCopperCode = Prev.m_bHasCopperCode;
-				DR.m_Nex.m_bHasLoadingScreen = Prev.m_bHasLoadingScreen;
-				DR.m_Nex.m_bLoadingScreenApplied = Prev.m_bLoadingScreenApplied;
-				DR.m_Nex.m_BanksOffset = Prev.m_BanksOffset;
-				DR.m_Nex.m_BanksPresent = Prev.m_BanksPresent;
-			}
-		}
-		DR.m_Options.m_bResetTrap = A.m_bResetTrap;
-		DR.m_Options.m_bLenientUndocEd = A.m_bLenientUndocEd;
-		DR.m_Options.m_bNoCopper = A.m_bNoCopper;
-		DR.m_Options.m_bPixelAccurate = A.m_bPixelAccurate;
-		DR.m_Options.m_bAyEnabled = A.m_bAyEnabled;
-		DR.m_Options.m_bTurboSound = A.m_bTurboSound;
-		DR.m_Options.m_bVfsReadOnly = A.m_bVfsReadOnly;
-		DR.m_Options.m_IntWindowMode = A.m_IntWindowMode;
-		DR.m_Options.m_TapTypeFrame = A.m_TapTypeFrame;
-		DR.m_Options.m_bTapTypeFrameSet = A.m_bTapTypeFrameSet;
-		DR.m_Options.m_InputTapFrames = A.m_InputTapFrames;
-		DR.m_Options.m_bInputLog = A.m_bInputLog;
-		DR.m_ExternalRefs.m_Rom48Path = A.m_Rom48Path;
-		DR.m_ExternalRefs.m_Rom128Path = A.m_Rom128Path;
-		DR.m_ExternalRefs.m_RomTrdPath = A.m_RomTrdPath;
-		DR.m_ExternalRefs.m_TrdDiskPath = A.m_TrdPath;
-		DR.m_ExternalRefs.m_InputScriptPath = A.m_InputPath;
-		DR.m_ExternalRefs.m_RomPlus3Path = A.m_RomPlus3Path;
-		DR.m_ExternalRefs.m_DckPath = A.m_DckPath;
-		DR.m_ExternalRefs.m_TapPath = A.m_TapPath;
-
 		std::string DumpError;
-		bDumpWritten = WriteDumpJson(DR, A.m_DumpOutPath.c_str(), DumpError);
+		bDumpWritten = WriteCheckpoint(A.m_DumpOutPath, DumpError);
 		if (!bDumpWritten)
 		{
 			bOutputFailed = true;

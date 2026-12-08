@@ -32,3 +32,18 @@ annotated calls, not all reentry.
 Queries report truncation and unresolved targets. Bank reports separate errors,
 unverified cases and coverage/assumptions. `--asm-banks` exits 1 for reported
 errors; exit 2 means invalid inputs or unavailable source data.
+
+To check a symbol's live value, use a manifest-bound native batch:
+
+```json
+{"version":1,"steps":[
+  {"op":"read_value","symbol":"Counter","type":"u16le"},
+  {"op":"expect","left":{"symbol":"Counter","type":"u16le"},"compare":"le","right":{"symbol":"CounterLimit"}}
+]}
+```
+
+An address-only symbol needs a verified physical page. If its SLD record is
+unbanked, root `"symbol_slots":{"4":4}` maps CPU slot 4 to physical 8K page 4
+for symbol resolution only. This is a project-specific example, not a default
+mapping, and never overrides a banked SLD record. The executable handles SLD
+geometry and aliases; do not implement another parser in a script.

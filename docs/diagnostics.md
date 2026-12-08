@@ -6,6 +6,11 @@ operations, devices, diagnostic schemas, limits and whether tracing was compiled
 in. `capability_revision` identifies the interface revision, not a game build.
 All features here also work with `INSPECCY_TRACE_SUPPORT=OFF`.
 
+For saved scalar baselines, timing/interrupt comparisons and native
+capture/checkpoint steps, see [batch experiments](batch.md). Their capabilities
+are `batch_assertions_version`, `batch_artifacts_version` and
+`batch_symbol_slots_version`; each is 1 in the current interface.
+
 ## Stopped CPU, mapping and stack
 
 ```text
@@ -65,7 +70,7 @@ of the plan before any step executes.
 | `palette` | `layer`: ula/layer2/sprites/tilemap; `bank`: 1/2; `start`/`count`: entries within 0..255. Default `encoding:"rgb333"` gives integers in `values`. `encoding:"raw"` gives two bytes per entry in `hex`. Next only. |
 | `sprite_attrs` | `start`/`count` within 128 slots; `hex` contains five stored bytes per slot, even for a four-byte sprite. |
 | `sprite_pattern` | `slot` 0..63; `offset`/`length` within its 256 bytes; result is `hex`. |
-| `ay` | `chip` 0/1; `start`/`count` within 16 registers; result is `values`, `available`, global emulation `enabled`, `latch` and `active_chip`. Chip 1 requires `--ts`. |
+| `ay` | `chip` 0/1; `start`/`count` within 16 registers; result is `values`, `available`, global emulation `enabled`, `latch` and `active_chip`. Chip 1 requires `--ts` (implied on a Next). |
 
 `expect_device` infers length from `values` (RGB333/AY) or `hex` (raw palettes/
 sprites), so omit count/length. Raw palette expectations must contain whole
@@ -123,11 +128,66 @@ capture, identified by `initial_cycle`; diagnostic history is not snapshot state
 Status and batch reports include compact totals. Capture is disabled during
 pixel replay and introduces no new stop reason or interrupt servicing changes.
 
+## Span statistics
+
+A span is the time between two program locations. Use it to learn how long a
+routine, an interrupt handler or one turn of a loop takes, and how that compares
+with the frame.
+
+Configuration version 1:
+
+```json
+{"version":1,"spans":[
+  {"name":"handler","start":{"symbol":"Interrupt"},"end":{"symbol":"InterruptDone"}},
+  {"name":"main_turn","start":{"symbol":"MainLoop"}},
+  {"name":"draw","start":{"pc":"$C853"},"end":{"pc":"$C91F","page":14},"budget_cycles":20000}
+]}
+```
+
+```text
+inspeccy --tap program.tap --machine 48k --rom48 48.rom --sld program.sld --seconds 120 --span-stats spans.json --no-dump --no-bmp --no-status
+```
+
+The default output is CONFIG.result.json. One to 16 spans are allowed. A location
+is `pc` (a number or a `$hex` string), optionally with the 8K physical `page` on a
+Next, or a `symbol`. Without `end`, the span is the period between visits to
+`start`. Symbols may come from a build manifest or from a plain `--sld`; with the
+latter the report's identity says `unverified`, because nothing ties those
+symbols to the loaded image.
+
+A span opens when the CPU is about to execute `start` and closes when it is about
+to execute `end`. The length is the cycle count between those two instants, so it
+includes any interrupt handlers, DMA transfers and contention in between. It does
+not include the acceptance of the interrupt that led to `start`: a handler span
+is 19 T shorter than the time from the interrupt pulse in IM 2. A second visit to
+`start` while the span is open leaves it open and is counted in `reentered`. A
+span that is still open when the run ends is not counted; `open_at_end` reports it.
+
+Each span reports `count`, `min`, `median`, `p95`, `max`, `mean` and `total`
+cycles. The budget is `budget_cycles`, or the frame interrupt period when the span
+closed, which follows turbo changes. `max_percent` and `median_percent` are
+relative to it, and `over_budget` counts the spans that exceeded it. With no frame
+interrupt and no `budget_cycles` these are null. `worst` gives the longest span's
+`start_cycle` and `start_emulated_ns`, so that a second run with `--cycles` and
+`--dump-out` can stop just before it.
+
+`min`, `max`, `mean`, `total` and the counts cover every span. The median and p95
+come from the first `max_samples` lengths (default 65536, at most 1048576);
+`omitted_samples` says how many later ones they exclude.
+
+One line per span is printed to stderr, and the status and batch reports carry
+the compact figures under `span_stats`. Counts cover all runs in one invocation.
+Measuring does not change guest state or timing, but it selects the general
+dispatcher, so the run itself is slower. Capture is disabled during pixel replay.
+
+A span tells how long code ran. It does not tell whether an interrupt was lost:
+for that, read `missed` in the result line or use interrupt attribution above.
+
 ## Validation and skills
 
 `tests/cpp/test_inspection.cpp` and `test_inspection.py` cover mapping, device uploads,
-side effects, invalid plans, limits, pulse/guard distinctions, 50/60 Hz and turbo
-changes. `benchmark_diagnostics.py` compares local repeated timings and report
+side effects, invalid plans, limits, pulse/guard distinctions, span statistics,
+50/60 Hz and turbo changes. `benchmark_diagnostics.py` compares local repeated timings and report
 sizes, optionally against `--baseline` from before a change; it is not a portable
 CI timing threshold. Compare interrupt observations with the program's own
 counters when establishing what a missed update means.

@@ -1,7 +1,8 @@
 #pragma once
 // Unified audio render (--audio-out): every sound source the machine has -
-// both AY chips, the Next's four DACs (A and B left, C and D right; $DF
-// always live, the other ports behind NR_08 bit 3),
+// every AY chip (one, TurboSound's two, the Next's three), the Next's four
+// DACs (A and B left, C and D right; $DF always live, the other ports behind
+// NR_08 bit 3),
 // the beeper - logged as wall-nanos events during the run and rendered
 // offline into ONE WAV at Finalise().
 //
@@ -66,6 +67,7 @@ struct AudioRenderer final
 		kSrcDac1f = 3, // A = sample byte, DAC A (port $1F)
 		kSrcBeeper = 4, // A = EAR bit (0/1), from $FE bit 4
 		kSrcDacMask = 5, // A = sample byte, B = the DACs (bit 0..3 = A..D)
+		kSrcAy2Reg = 6, // the Next's third chip
 	};
 
 	enum StereoMode : uint8_t
@@ -79,10 +81,12 @@ struct AudioRenderer final
 
 	// Hot-path appends (called from the I/O dispatcher; renderer non-null
 	// only when --audio-out was given).
+	// Chip = 0..2
 	void OnAyWrite(int Chip, uint8_t Reg, uint8_t Value, uint64_t WallNanos)
 	{
-		m_Events.push_back({WallNanos, Chip ? kSrcAy1Reg : kSrcAy0Reg, Reg, Value});
-		++m_AyWrites[Chip ? 1 : 0];
+		constexpr uint8_t kSrc[3] = {kSrcAy0Reg, kSrcAy1Reg, kSrcAy2Reg};
+		m_Events.push_back({WallNanos, kSrc[Chip], Reg, Value});
+		++m_AyWrites[Chip];
 	}
 	void OnDacWrite(uint8_t Mask, uint8_t Sample, uint64_t WallNanos)
 	{
@@ -132,7 +136,7 @@ struct AudioRenderer final
 	}
 	uint64_t AyWritesLogged(int C) const
 	{
-		return m_AyWrites[C & 1];
+		return m_AyWrites[C];
 	}
 	uint64_t DacWritesLogged() const
 	{
@@ -167,7 +171,7 @@ struct AudioRenderer final
 	{
 		return m_LastDacNanos;
 	}
-	bool RestoreFromDump(const std::vector<uint8_t>& PackedEvents, uint64_t AyWrites0, uint64_t AyWrites1,
+	bool RestoreFromDump(const std::vector<uint8_t>& PackedEvents, uint64_t AyWrites0, uint64_t AyWrites1, uint64_t AyWrites2,
 		uint64_t DacWrites, uint64_t BeeperEdges, uint64_t FirstDacNanos, uint64_t LastDacNanos,
 		uint64_t SamplesAlreadyWritten);
 
@@ -184,7 +188,7 @@ struct AudioRenderer final
 	uint32_t m_Rate;
 	StereoMode m_Mode;
 	std::vector<Event> m_Events;
-	uint64_t m_AyWrites[2] = {0, 0};
+	uint64_t m_AyWrites[3] = {0, 0, 0};
 	uint64_t m_DacWrites = 0;
 	uint64_t m_BeeperEdges = 0;
 	uint64_t m_FirstDacNanos = UINT64_MAX;

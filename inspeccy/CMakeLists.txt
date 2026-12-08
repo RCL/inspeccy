@@ -14,6 +14,7 @@ SET(INSPECCY_SOURCES
     src/build_identity.cpp
     src/inspection.cpp
     src/irq_report.cpp
+    src/span_report.cpp
     src/base64.cpp
     src/dump.cpp
     src/main.cpp

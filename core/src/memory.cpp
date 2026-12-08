@@ -1396,14 +1396,17 @@ void MemoryBus::WritePort7FFD(uint8_t Value)
 	{
 		return;
 	}
+	const uint8_t Old = m_Port7FFD;
 	if (m_bIsPlus3)
 	{
 		// +2A/+3: the second port ($1FFD) shares the ROM select and the special
 		// all-RAM mode, so both ports go through MapPlus3.
 		MapPlus3(Value, m_Port1FFD);
+		NoteScreenPaging(Old);
 		return;
 	}
 	m_Port7FFD = Value;
+	NoteScreenPaging(Old);
 	// Mirror the shadow-screen select into NR $69 bit 6 (its read-back alias).
 	m_NextRegs[0x69] = uint8_t((m_NextRegs[0x69] & ~0x40) | ((Value & 0x08) ? 0x40 : 0x00));
 	// On ZX-Evo the 48K lock (bit5) only bites once EFF7 LOCKMEM (bit2) is set -

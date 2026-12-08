@@ -500,25 +500,7 @@ bool Machine::Boot(const Options& Opt, std::string& Err)
 		R.m_CurrentMhz = NewMhz;
 		R.m_NanosPerCycleQ20 = uint64_t((1000.0 * (1ull << 20)) / NewMhz + 0.5);
 		const uint64_t OldFramePeriod = R.m_Cpu->m_FrameIntPeriod;
-		if (R.m_Cpu->m_FrameIntPeriod > 0)
-		{
-			const uint64_t NewPeriod = uint64_t(double(R.m_Cpu->m_FrameIntPeriod) * NewMhz / OldMhz + 0.5);
-			R.m_Cpu->m_FrameIntPeriod = NewPeriod;
-			R.m_Cpu->m_NextFrameIntCycle = R.m_Cpu->m_Cycles + NewPeriod;
-			// the beam drawer's frame boundaries follow the interrupt onto the
-			// new grid (see the CLI's turbo callback)
-			if (R.m_NextBeamFrameCycle != 0 && R.m_NextBeamFrameCycle != UINT64_MAX)
-			{
-				R.m_NextBeamFrameCycle = R.m_Cpu->m_NextFrameIntCycle;
-			}
-			R.m_Cpu->m_IntWindow = uint64_t(double(R.m_Cpu->m_IntWindow) * NewMhz / OldMhz + 0.5);
-			R.m_Mem.SetFrameIntPeriodHint(NewPeriod);
-			if (R.m_Cpu->m_bLineIntEnabled)
-			{
-				R.m_Cpu->m_NextLineIntCycle = R.m_Mem.CycleOfRasterLine(
-					R.m_Cpu->m_LineIntLine, R.m_Cpu->m_Cycles, R.m_Cpu->m_NextFrameIntCycle, R.m_Cpu->m_FrameIntPeriod);
-			}
-		}
+		RescaleVideoClock(R, OldMhz, NewMhz);
 		if (R.m_Video)
 		{
 			const uint64_t Left =

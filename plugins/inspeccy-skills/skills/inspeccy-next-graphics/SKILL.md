@@ -14,8 +14,11 @@ Locate Inspeccy and check `--capabilities`. For a state question, use native
 or pattern bytes. Read [device recipes](references/devices.md) for selectors and
 encodings. Use the build manifest to bind symbols. Inspect state at a known
 completed update boundary: half-finished uploads can resemble missing sprites.
-A stopped state represents that instant; a completed-frame capture may involve
-replay. State which evidence you used.
+A stopped state represents that instant. Use batch `capture` mode `current`
+for that still, or `completed` with `--pixel-accurate` for the last full frame
+in the same run. Check `batch_artifacts_version` and state which evidence you
+used. Put captures beside device checks at selected steps; no dump parser or
+capture script is needed.
 
 Choose palette layer/bank explicitly. Distinguish RGB333 from two-byte hardware
 encoding and retain raw flags when investigating priority. Do not assume index

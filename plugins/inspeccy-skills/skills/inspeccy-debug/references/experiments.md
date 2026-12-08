@@ -16,18 +16,44 @@ valid stack and sentinel for the fixture rather than copying another program.
 
 ```json
 {"version":1,"steps":[
-  {"op":"read_value","symbol":"Counter","type":"u16le","name":"before"},
+  {"op":"let","name":"before","value":{"symbol":"Counter","type":"u16le"}},
   {"op":"run","cycles":10000},
-  {"op":"expect_value","symbol":"Counter","type":"u16le","value":10},
+  {"op":"expect","name":"counter advances","left":{"symbol":"Counter","type":"u16le"},"compare":"gt","right":{"saved":"before"}},
+  {"op":"checkpoint","path":"states/after.json"},
+  {"op":"capture","mode":"current","path":"frames/after.bmp"},
   {"op":"read_state","stack_words":8,"pc_bytes":16}
 ]}
 ```
 
 All steps are validated before batch mutation. Exit 4 means invalid input;
-exit 9 means execution/assertion failure. Read `error`, `failed_step` and
+exit 9 means execution/assertion failure; exit 3 means artifact I/O failure.
+Read `error`, `failed_step` and
 `failure`, including its bounded `state`, before escalating to a dump.
 Observations carry step/name/cycles; `read_state` returns a `state` object.
 `--inspect-out` writes a wrapper with `stop` and the same `state` object.
+
+`expect` supports `eq/ne/lt/le/gt/ge`, signed integers, register operands such
+as `{"register":"F","mask":1}`, memory types `u8/u16le/u32le/i8/i16le/i32le`,
+and `{"saved":"before","add":1}`. Save a new baseline in each repeat to
+check individual updates. `{"metric":"last_cycles"}` measures the preceding
+run/call; `cycles` is relative to this batch. `interrupts`, `missed_interrupts`
+and `wall_nanos` are cumulative, so save a baseline before checking a delta.
+Counter arithmetic does not implicitly wrap.
+
+Use `fill` with `page`, `offset`, `length` and a byte `value` to initialize
+fixture RAM; `symbol` may replace `page`. All ranges stay within one 8K page.
+For verified unbanked RAM symbols, add root `"symbol_slots":{"4":4}` (example
+CPU slot 4 to physical page 4). Banked SLD symbols keep their own pages.
+
+Check `batch_assertions_version`, `batch_artifacts_version` and
+`batch_symbol_slots_version` in capabilities. Artifact paths are relative to
+the plan file. Use `frame-{step}.bmp` or `state-{step}.json` in repeats; the
+placeholder is the expanded operation index. At most 256 artifacts are allowed.
+Resume a checkpoint with the normal `--resume` command, matching the build
+manifest. `--no-dump` does not suppress explicit checkpoints. `capture` mode
+`completed` requires `--pixel-accurate` and a completed frame; `current` is a
+still of stopped state. Dumps do not restore UART peers or completed-frame
+history, so keep visual evidence in the original run when those matter.
 
 IRQ configuration (use the project's actual guard, not this illustrative name):
 
@@ -44,8 +70,3 @@ boundaries. Omit `guards` to capture only expired pulses. `sources` accepts
 frame/line; `max_events:0` retains aggregate counts only. Inspect `summary`,
 `locations`, `events` and omitted/overflow counts. History starts afresh each
 invocation, including when resuming a snapshot.
-
-The optional Python adapter lives in Inspeccy's `tools/inspeccy_tools`
-(installed at `share/inspeccy/tools`). `run_batch` accepts step dicts and
-additional CLI flags in `extra`; snapshots require `dump=True`. The C++
-interfaces work without the adapter.

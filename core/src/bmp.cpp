@@ -102,6 +102,231 @@ inline void PutPixel(uint8_t* Image, int CanvasX, int CanvasY, uint8_t PalIdx)
 	}
 }
 
+// Paint a classic 4bpp canvas in beam order from the bus's raster timeline:
+// the last complete frame before the capture cycle (MemoryBus::RasterTimeline,
+// filled by the ULA port write). The caller draws the paper over it. Returns
+// false - the flat border stays - when the timeline is off or no frame has
+// completed yet.
+//
+// Beam geometry: a raster line is CyclesPerLine T long and starts, like the
+// frame interrupt, at the paper's left edge: 128 T of paper, the right border,
+// the blanking, then the left border of the NEXT line. The canvas shows
+// BorderPx pixels of border each side at PxPerT pixels per T (2 on a 256-wide
+// paper, 4 on Timex hi-res), so the left border is the last BorderPx/PxPerT
+// T of a line. The 48K's interrupt is exactly TopBorderLines lines before the
+// first paper byte; the 128K's is two T earlier, which is below one pixel.
+bool PaintBorderTimeline(
+	const MemoryBus& Mem, uint8_t* Image, int Stride, int CanvasW, int CanvasH, int BorderPx, int PaperW)
+{
+	const MemoryBus::RasterTimeline& T = Mem.GetRasterTimeline();
+	if (!T.m_bEnabled || T.m_Period == 0 || T.m_LinesPerFrame <= 0)
+	{
+		return false;
+	}
+	const uint64_t Origin = Mem.FrameOriginFor(T.m_Now, T.m_Period);
+	if (Origin < T.m_Period)
+	{
+		return false; // no complete frame yet
+	}
+	const uint64_t Start = Origin - T.m_Period;
+	Mem.PruneRasterTimeline(Start);
+	const uint64_t CyclesPerLine = T.m_Period / uint64_t(T.m_LinesPerFrame);
+	const int PxPerT = PaperW / 128;
+	const uint64_t PaperT = 128;
+	const uint64_t BorderT = uint64_t(BorderPx / PxPerT);
+	const uint64_t LeftStartT = CyclesPerLine - BorderT;
+	const int FirstRow = T.m_TopBorderLines - BorderPx; // raster line of canvas row 0
+	const int64_t Pixels = int64_t(CanvasW) * int64_t(CanvasH);
+	// Paper-left phase of raster line 0; a cycle before it is the previous
+	// frame's last line (off the canvas - its colour carries into this frame).
+	const int64_t Line0 = int64_t(Start) + T.m_PaperOffsetT;
+	auto IndexFor = [&](uint64_t Cycle) -> int64_t
+	{
+		const int64_t Rel = int64_t(Cycle) - Line0;
+		int64_t Row = Rel >= 0 ? Rel / int64_t(CyclesPerLine) : -1 - (-Rel - 1) / int64_t(CyclesPerLine);
+		const uint64_t X = uint64_t(Rel - Row * int64_t(CyclesPerLine));
+		int64_t Px;
+		if (X < PaperT + BorderT)
+		{
+			Px = int64_t(BorderPx) + int64_t(X) * PxPerT; // paper, then the right border
+		}
+		else if (X < LeftStartT)
+		{
+			++Row; // blanking: the next row's left edge
+			Px = 0;
+		}
+		else
+		{
+			++Row; // the left border belongs to the next row
+			Px = int64_t(X - LeftStartT) * PxPerT;
+		}
+		Row -= FirstRow;
+		if (Row < 0)
+		{
+			return 0;
+		}
+		if (Row >= CanvasH)
+		{
+			return Pixels;
+		}
+		return Row * CanvasW + Px;
+	};
+	auto Fill = [&](int64_t From, int64_t To, uint8_t Idx)
+	{
+		for (int64_t I = From; I < To; ++I)
+		{
+			const int Cx = int(I % CanvasW), Cy = int(I / CanvasW);
+			const int Off = (CanvasH - 1 - Cy) * Stride + (Cx >> 1);
+			Image[Off] = (Cx & 1) ? uint8_t((Image[Off] & 0xF0) | (Idx & 0x0F))
+								  : uint8_t((Image[Off] & 0x0F) | uint8_t((Idx & 0x0F) << 4));
+		}
+	};
+	uint8_t Colour = T.m_BaseColour;
+	int64_t Pos = 0;
+	for (const MemoryBus::BorderEvent& E : T.m_Events)
+	{
+		if (E.m_Cycle >= Origin)
+		{
+			break; // the frame in progress: next time
+		}
+		const int64_t Idx = IndexFor(E.m_Cycle);
+		Fill(Pos, Idx, Colour);
+		if (Idx > Pos)
+		{
+			Pos = Idx;
+		}
+		Colour = E.m_Colour;
+	}
+	Fill(Pos, Pixels, Colour);
+	return true;
+}
+
+// Paint the paper in beam order from the bus's raster timeline: the last
+// complete frame before the capture cycle, from the screen bytes as the ULA
+// fetched them. The frame's writes are undone from the current bytes back to
+// the frame start, then replayed as the beam passes them. The ULA fetches the
+// two bitmap and two attribute bytes of each pair of cells during the 8 T
+// before the pair is displayed (fetch T = display T - 8 + 0..3); a write in
+// the same T as a fetch lands after it. In hi-res the "attribute" fetch is the
+// second display file's byte. FLASH is not modelled, as in the stills. Mode
+// switches (Timex $FF, 128K $7FFD bit 3) take effect at the next fetch. Put
+// gets canvas coordinates; a hi-res line on a 256-wide canvas keeps ink per
+// pixel pair, a normal line on a 512-wide canvas doubles. Returns false - the
+// caller paints the end-of-frame still - when the timeline is off or no frame
+// has completed yet.
+template <typename PutFn>
+bool PaintScreenTimeline(const MemoryBus& Mem, bool bTimex, int Border, int PaperW, PutFn Put)
+{
+	const MemoryBus::RasterTimeline& T = Mem.GetRasterTimeline();
+	if (!T.m_bEnabled || T.m_Period == 0 || T.m_LinesPerFrame <= 0)
+	{
+		return false;
+	}
+	const uint64_t Origin = Mem.FrameOriginFor(T.m_Now, T.m_Period);
+	if (Origin < T.m_Period)
+	{
+		return false; // no complete frame yet
+	}
+	const uint64_t Start = Origin - T.m_Period;
+	Mem.PruneRasterTimeline(Start);
+	const uint64_t CyclesPerLine = T.m_Period / uint64_t(T.m_LinesPerFrame);
+
+	// The screen state now, undone to the frame start.
+	std::vector<uint8_t> Vram(2 * 0x4000);
+	memcpy(Vram.data(), Mem.Ram16KBank(5), 0x4000);
+	memcpy(Vram.data() + 0x4000, Mem.Ram16KBank(7), 0x4000);
+	uint8_t Scld = Mem.GetScldMode();
+	uint8_t Port7FFD = Mem.GetPort7FFD();
+	const std::vector<MemoryBus::ScreenEvent>& E = T.m_Screen;
+	auto Apply = [&](const MemoryBus::ScreenEvent& S, uint8_t V)
+	{
+		switch (S.m_Kind)
+		{
+			case MemoryBus::kScreenEventWrite:
+				Vram[size_t(S.m_Bank == 7 ? 0x4000 : 0) + S.m_Offset] = V;
+				break;
+			case MemoryBus::kScreenEventScld:
+				Scld = V;
+				break;
+			case MemoryBus::kScreenEventPaging:
+				Port7FFD = V;
+				break;
+			default:
+				break;
+		}
+	};
+	for (size_t I = E.size(); I-- > 0;)
+	{
+		Apply(E[I], E[I].m_Old);
+	}
+	size_t Next = 0;
+	auto Advance = [&](uint64_t Cycle)
+	{
+		while (Next < E.size() && E[Next].m_Cycle < Origin && E[Next].m_Cycle < Cycle)
+		{
+			Apply(E[Next], E[Next].m_Value);
+			++Next;
+		}
+	};
+
+	uint8_t Line[512], LineInk[512];
+	for (int Y = 0; Y < 192; ++Y)
+	{
+		const uint64_t Display = Start + uint64_t(T.m_PaperOffsetT) + uint64_t(T.m_TopBorderLines + Y) * CyclesPerLine;
+		const int Third = Y / 64, RowInThird = (Y / 8) % 8, ScanInRow = Y % 8, CharRow = Y / 8;
+		for (int XB = 0; XB < 32; ++XB)
+		{
+			const uint64_t Fetch = Display + uint64_t(XB & ~1) * 4 - 8 + uint64_t(XB & 1) * 2;
+			const int Addr = (Third << 11) | (ScanInRow << 8) | (RowInThird << 5) | XB;
+			Advance(Fetch);
+			const bool bHires = bTimex && (Scld & 0x04) != 0;
+			const bool bExt = bTimex && !bHires && (Scld & 0x02) != 0;
+			const bool bScreen2 = bTimex && !bHires && !bExt && (Scld & 0x01) != 0;
+			const uint8_t* Bank = Vram.data() + ((!bTimex && (Port7FFD & 0x08)) ? 0x4000 : 0);
+			const int Base = bScreen2 ? 0x2000 : 0;
+			const uint8_t Pix = Bank[Base + Addr];
+			Advance(Fetch + 1);
+			uint8_t InkI, PaperI, Pix2 = 0;
+			if (bHires)
+			{
+				Pix2 = Bank[0x2000 + Addr];
+				PaperI = uint8_t((Scld >> 3) & 0x07);
+				InkI = uint8_t(PaperI ^ 0x07);
+			}
+			else
+			{
+				const uint8_t Attr = bExt ? Bank[0x2000 + Addr] : Bank[Base + 0x1800 + CharRow * 32 + XB];
+				const bool bBr = (Attr & 0x40) != 0;
+				InkI = uint8_t((Attr & 0x07) + (bBr ? 8 : 0));
+				PaperI = uint8_t(((Attr >> 3) & 0x07) + (bBr ? 8 : 0));
+			}
+			for (int P = 0; P < 16; ++P) // 16 hi-res pixels per cell
+			{
+				const bool bSet = bHires ? ((((P < 8) ? Pix : Pix2) >> (7 - (P & 7))) & 1) != 0
+										 : ((Pix >> (7 - (P >> 1))) & 1) != 0;
+				Line[XB * 16 + P] = bSet ? InkI : PaperI;
+				LineInk[XB * 16 + P] = bSet ? 1 : 0;
+			}
+		}
+		if (PaperW == 512)
+		{
+			for (int X = 0; X < 512; ++X)
+			{
+				Put(Border + X, Border + Y, Line[X]);
+			}
+		}
+		else
+		{
+			for (int X = 0; X < 256; ++X)
+			{
+				const int A = X * 2; // a hi-res line on a 256-wide canvas: ink wins the pair
+				Put(Border + X, Border + Y, (LineInk[A + 1] && !LineInk[A]) ? Line[A + 1] : Line[A]);
+			}
+		}
+	}
+	return true;
+}
+
 } // namespace
 
 bool WriteSpectrumScreenBmp(const MemoryBus& Mem, const char* Path, std::string& OutError)
@@ -119,9 +344,12 @@ bool WriteSpectrumScreenBmp(const MemoryBus& Mem, const char* Path, std::string&
 	// Pre-fill with border colour packed into both nibbles.
 	const uint8_t BorderByte = uint8_t((BorderIdx << 4) | BorderIdx);
 	memset(Image, BorderByte, sizeof(Image));
+	PaintBorderTimeline(Mem, Image, kRowStride4bpp, kCanvasW, kCanvasH, kBorder, kPaperW); // if recording
+	const bool bBeamPaper = PaintScreenTimeline(
+		Mem, false, kBorder, kPaperW, [&](int Cx, int Cy, uint8_t Idx) { PutPixel(Image, Cx, Cy, Idx); });
 
-	// Paper area: overlay decoded Spectrum pixels.
-	for (int Y = 0; Y < kPaperH; ++Y)
+	// Paper area: overlay decoded Spectrum pixels (the end-of-frame still).
+	for (int Y = 0; Y < (bBeamPaper ? 0 : kPaperH); ++Y)
 	{
 		const int Third = Y / 64;
 		const int RowInThird = (Y / 8) % 8;
@@ -488,6 +716,7 @@ bool WriteTimexScreenBmp(const MemoryBus& Mem, const char* Path, std::string& Ou
 	const int CanvasH = 192 + 2 * Border;
 	const int Stride = ((CanvasW * 4 + 31) / 32) * 4; // 4bpp, 4-byte aligned rows
 	std::vector<uint8_t> Image(size_t(Stride) * size_t(CanvasH), uint8_t((BorderIdx << 4) | BorderIdx));
+	PaintBorderTimeline(Mem, Image.data(), Stride, CanvasW, CanvasH, Border, PaperW); // if recording
 
 	auto Put = [&](int Cx, int Cy, uint8_t Idx)
 	{
@@ -502,7 +731,12 @@ bool WriteTimexScreenBmp(const MemoryBus& Mem, const char* Path, std::string& Ou
 		}
 	};
 
-	if (bHires)
+	if (PaintScreenTimeline(Mem, true, Border, PaperW, Put))
+	{
+		// beam-ordered paper from the raster timeline; the canvas width follows
+		// the mode at the capture cycle
+	}
+	else if (bHires)
 	{
 		// 512x192: for each byte column, 8 pixels from file 1 ($4000+Addr) then 8
 		// from file 2 ($6000+Addr). 2 colours: bits 3-5 = paper, ink = complement.
@@ -2291,6 +2525,7 @@ void BeamDrawer::Configure(uint64_t FrameIntPeriod, int LinesPerFrame, int TopBo
 	m_CyclesPerLine = m_Period / uint64_t(m_Lines);
 	m_Image.assign(size_t(kCompImageSize), 0);
 	m_Completed.assign(size_t(kCompImageSize), 0);
+	m_ClassicPaper.assign(256 * 192 * 3, 0);
 	m_Cursor = 0;
 	m_FrameOrigin = ~uint64_t(0);
 	m_bHaveCompleted = false;
@@ -2300,6 +2535,84 @@ void BeamDrawer::Begin(uint64_t Origin)
 {
 	m_FrameOrigin = Origin;
 	m_Cursor = 0;
+	m_ClassicFetch = 0;
+	m_ClassicTiming = 0;
+	m_bClassicPaper = true;
+}
+
+void BeamDrawer::FetchClassicUla(const MemoryBus& Mem, uint64_t Cycle)
+{
+	// In explicit Spectrum compatibility timing, ordinary ULA memory is
+	// fetched a byte at a time. Sampling live VRAM once per compositor span
+	// can split one attribute cell into colours the ULA never fetched. Use
+	// the same byte-fetch timeline as the classic-machine renderer above.
+	// Enhanced layers/modes retain the general Next compositor; never flatten
+	// a mixed Layer 2/sprite/tilemap frame through this compatibility path.
+	const int Timing = (Mem.GetNextReg(0x03) >> 4) & 7;
+	const auto* Clip = Mem.GetClipWindow(2);
+	if (!Mem.IsNext() || Timing < 1 || Timing > 4 || Mem.IsL2DisplayEnabled() ||
+		(Mem.GetNextReg(0x15) & 0x81) || (Mem.GetNextReg(0x6b) & 0x80) ||
+		(Mem.GetNextReg(0x68) & 0x80) || (Mem.GetScldMode() & 7) ||
+		Mem.GetNextReg(0x26) || Mem.GetNextReg(0x27) || (Mem.GetNextReg(0x43) & 1) ||
+		(Mem.GetNextReg(0x05) & 4) || Clip[0] != 0 || Clip[1] != 255 || Clip[2] != 0 || Clip[3] != 191 ||
+		(m_ClassicTiming && m_ClassicTiming != Timing))
+		m_bClassicPaper = false;
+	if (!m_bClassicPaper) return;
+	m_ClassicTiming = Timing;
+	const uint64_t Line = Timing == 2 || Timing == 3 ? 228 : 224;
+	const uint64_t Lines = Timing == 4 ? 320 : Timing == 1 ? 312 : 311;
+	const uint64_t Top = Timing == 4 ? 80 : Timing == 1 ? 64 : 63;
+	const uint64_t Offset = Timing == 4 ? 68 : 0;
+	const uint64_t BasePeriod = Line * Lines;
+	const uint64_t Rel = Cycle >= m_FrameOrigin ? Cycle - m_FrameOrigin : 0;
+	const auto* Pal = Mem.GetPalette(ActiveUlaPaletteIndex(Mem));
+	while (m_ClassicFetch < 192 * 32 * 2)
+	{
+		const int Cell = m_ClassicFetch / 2, X = Cell % 32, Y = Cell / 32;
+		const bool Attr = (m_ClassicFetch & 1) != 0;
+		const uint64_t Fetch = (Top + Y) * Line + Offset + (X & ~1) * 4 - 8 + (X & 1) * 2 + Attr;
+		if (Fetch * m_Period > Rel * BasePeriod) break;
+		const auto* Vram = Mem.Ram16KBank(Mem.GetPort7FFD() & 8 ? 7 : 5);
+		if (!Attr)
+			m_ClassicBitmap = Vram[(Y & 192) * 32 + (Y & 7) * 256 + (Y & 56) * 4 + X];
+		else
+		{
+			const uint8_t A = Vram[6144 + (Y / 8) * 32 + X];
+			for (int P = 0; P < 8; ++P)
+			{
+				const uint8_t Index = m_ClassicBitmap & (128 >> P) ?
+					uint8_t((A & 7) | ((A & 64) >> 3)) : uint8_t(16 + ((A >> 3) & 7) + ((A & 64) >> 3));
+				const auto Colour = Pal[Index][0] == Mem.GetNextReg(0x14) ?
+					DecodeNxEntry(Mem.GetNextReg(0x4a), 0) : DecodeNxEntry(Pal[Index][0], Pal[Index][1]);
+				auto* Out = &m_ClassicPaper[(Y * 256 + X * 8 + P) * 3];
+				Out[0] = Colour.m_B; Out[1] = Colour.m_G; Out[2] = Colour.m_R;
+			}
+		}
+		++m_ClassicFetch;
+	}
+}
+
+void BeamDrawer::Complete(const MemoryBus& Mem, const SpritesState* Sprites)
+{
+	FetchClassicUla(Mem, m_FrameOrigin + m_Period);
+	DrawSpan(Mem, Sprites, m_Cursor, kCompW * kCompH);
+	if (m_bClassicPaper && m_ClassicFetch == 192 * 32 * 2)
+	{
+		for (int Y = 0; Y < 192; ++Y) for (int X = 0; X < 256; ++X)
+		{
+			const auto* P = &m_ClassicPaper[(Y * 256 + X) * 3];
+			PutComp(m_Image.data(), X + 32, Y + 32, Rgb888{P[2], P[1], P[0]});
+		}
+	}
+	m_Completed = m_Image;
+	m_bHaveCompleted = true;
+}
+
+void BeamDrawer::Reclock(uint64_t FrameIntPeriod, uint64_t FrameOrigin)
+{
+	m_Period = FrameIntPeriod;
+	m_CyclesPerLine = m_Period / uint64_t(m_Lines);
+	m_FrameOrigin = FrameOrigin;
 }
 
 // Composite pixel index the beam is scanning at absolute `Cycle`. Composite Y
@@ -2381,11 +2694,10 @@ void BeamDrawer::FlushTo(const MemoryBus& Mem, const SpritesState* Sprites, uint
 	int Guard = 0;
 	while (Cycle >= m_FrameOrigin + m_Period && Guard++ < 8)
 	{
-		DrawSpan(Mem, Sprites, m_Cursor, kCompW * kCompH);
-		m_Completed = m_Image;
-		m_bHaveCompleted = true;
+		Complete(Mem, Sprites);
 		Begin(Mem.FrameOriginFor(m_FrameOrigin + m_Period + m_Period / 2, m_Period));
 	}
+	FetchClassicUla(Mem, Cycle);
 	const int Target = PixelForCycle(Cycle);
 	if (Target > m_Cursor)
 	{
@@ -2400,10 +2712,8 @@ void BeamDrawer::Finish(const MemoryBus& Mem, const SpritesState* Sprites)
 	{
 		return;
 	}
-	DrawSpan(Mem, Sprites, m_Cursor, kCompW * kCompH);
+	Complete(Mem, Sprites);
 	m_Cursor = kCompW * kCompH;
-	m_Completed = m_Image;
-	m_bHaveCompleted = true;
 }
 
 bool BeamDrawer::CopyCompletedBgr(uint8_t* OutBgrTopDown, int RowPitch) const

@@ -26,6 +26,11 @@ report ambiguous/unresolved symbols. Layout free space is measured against
 declared limits; it is not a measured stack high-water mark. Keep assembler
 assertions too.
 
+Use the native batch interface for dynamic checks of these symbols: bind the
+matching build manifest, then `read_value`, `expect` or `call` by symbol.
+Explicit `symbol_slots` can locate an unbanked RAM label only when the project
+establishes that mapping. Do not reparse SLD or dump banks in an agent script.
+
 Bank checks cover declared ranges and supported direct control/data accesses.
 External contracts are assumptions, and unverified accesses remain unverified.
 A clean report does not prove indirect pointer correctness, DMA ownership or

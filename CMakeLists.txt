@@ -40,15 +40,12 @@ ADD_SUBDIRECTORY(companions/ssim-compare)
 ADD_SUBDIRECTORY(companions/wav-compare)
 ADD_SUBDIRECTORY(companions/nextpi-sup)
 
-# Public Python/CLI adapters accompany an installed headless emulator.
-INSTALL(DIRECTORY tools/inspeccy_tools DESTINATION share/inspeccy/tools
-    FILES_MATCHING PATTERN "*.py" PATTERN "__pycache__" EXCLUDE)
-INSTALL(FILES tools/install_agent_skills.py tools/manual_run.py
-    tools/snapshot_periodic.py tools/snapshot_periodic.ps1
+# Optional skill installer and emulator maintenance tools.
+INSTALL(FILES tools/install_agent_skills.py
     tools/perf_benchmark.py tools/perf_benchmark_all.py tools/perf_benchmark_all.sh tools/README.md
     DESTINATION share/inspeccy/tools)
 INSTALL(DIRECTORY docs/ DESTINATION share/inspeccy/docs FILES_MATCHING PATTERN "*.md")
-INSTALL(FILES README.md LICENSE VERSION DESTINATION share/inspeccy)
+INSTALL(FILES README.md CHANGELOG LICENSE VERSION DESTINATION share/inspeccy)
 INSTALL(DIRECTORY plugins/inspeccy-skills DESTINATION share/inspeccy/plugins
     FILES_MATCHING PATTERN "*.md" PATTERN "*.json" PATTERN "__pycache__" EXCLUDE)
 
